@@ -2,6 +2,13 @@
 obj/
 dist/
 dist.zip
+dist-new/
 *.user
 *.suo
 .vs/
+
+# 登录凭据：等同于密码，绝不提交
+auth.json
+*.bak-*/
+CodexLogin-*.bat
+CodexLoginMigration/

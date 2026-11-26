@@ -24,6 +24,7 @@ Cursor 默认只记一个登录态。想同时用「公司号」和「个人号�
 | 会话同步 | 白名单同步最近项目、终端历史等 UI 状态，**绝不触碰 `cursorAuth/*` 凭证** |
 | 版本选择 | 多份 Cursor 安装时自动选版本最高的那份启动 |
 | 打开项目 | 指定用某个账号的实例打开某个文件夹 |
+| 导出 / 还原登录 | 把某个账号的登录态导出成一个文件，在另一台机器上还原后免登录（可选密码加密） |
 
 ## 安装
 
@@ -92,12 +93,19 @@ Services/
   InstanceService.cs        启动实例
   WindowActivator.cs        Win32 窗口前置
   StateDbReader.cs          只读 state.vscdb 取 Cursor 登录信息、按文本反查会话
+  CursorAuthStore.cs        读写 state.vscdb 里的 cursorAuth/*（还原登录用）
+  CursorSafeStorage.cs      Chromium safe storage：解/装 Cursor 的 token
+  Dpapi.cs                  DPAPI 保护 / 解保护（safe storage 密钥）
+  WindowsCredential.cs      Windows 凭据管理器的 Generic 凭据读写
+  LoginTransfer.cs          三个应用的登录信息导出 / 还原
   AntigravityLoginReader.cs 读 app_storage.json 取 Antigravity 登录名
   CodexLoginReader.cs       解析 auth.json 的 id_token 取 Codex 邮箱与套餐
   NotificationFeed.cs       读 Windows 通知库，取最近的应用通知
   NotificationAttribution.cs 判断通知属于哪个账号（会话标题 / 活跃时间）
   SettingsSync.cs           设置文件同步（哈希保护）
   SessionSync.cs            UI 状态同步（白名单）
+  SessionShare.cs           Antigravity 会话目录共享（junction）
+  ProjectMirror.cs          Antigravity 项目清单镜像（单向、剥授权）
   ProfileStore.cs           账号档案 JSON 持久化
   AppPrefs.cs               应用偏好
   AppCatalog.cs             三个应用的路径、进程名与隔离参数
@@ -105,12 +113,63 @@ Models/AccountProfile.cs    账号档案模型
 Models/AppKind.cs           应用枚举与 JSON 转换
 ```
 
+## 导出 / 还原登录信息
+
+卡片菜单里的「导出登录信息…」和「还原登录信息…」负责把某个账号的登录态搬到另一台机器。
+三个应用的登录位置互不相同，而且都带本机绑定，所以不能整目录拷贝——导出时统一解成明文，
+还原时再用目标机的密钥重新加密：
+
+| 应用 | 本机存放 | 跨机处理 |
+|---|---|---|
+| Cursor | `state.vscdb` 里的 `cursorAuth/*`，token 用该数据目录 `Local State` 的 Chromium safe storage 密钥加密（密钥由 DPAPI 保护） | 导出时解开，还原时用目标账号自己的密钥重新加密；目标目录没有密钥就新建一条 |
+| Antigravity | 主账号在 Windows 凭据管理器 `gemini:antigravity`；副账号在 `<沙箱>\home\.gemini\jetski-standalone-oauth-token` | 两边都是 JSON 明文，直接搬运；主账号写回凭据管理器，副账号写回文件 |
+| Codex | `CODEX_HOME\auth.json` | 本身就是明文 JSON，直接搬运 |
+
+导出文件是带表头的 JSON（`format` / `app` / `email` / `exportedAt` / `payload`）。
+导出时可以设密码，用的是 PBKDF2-SHA256（21 万次）派生 + AES-GCM 加密；留空则明文保存。
+还原时先读表头确认是哪个应用、哪个邮箱，应用不匹配会直接拒绝。
+
+几条限制：
+
+- **必须先关掉目标账号的实例**。运行中的进程会改写 `state.vscdb` 和 token 文件，边跑边写等于白写。
+- 导出只读，运行中也能导；但运行实例可能正在续期 token，必要时重导一次。
+- 同一个 refresh token 两地同时在线时，Google / OpenAI 侧可能因并发刷新互相踢掉，建议原机先退出登录。
+- `Local State` 的密钥解不开时（由其它 Windows 用户或其它机器创建）会直接报错，不会覆盖已有数据。
+
 ## Antigravity 多账号
 
 副账号启动时同时做三件事：窗口数据用独立的 `--user-data-dir`、用户目录指向该账号的沙箱
 （对话和登录落在 `<沙箱>\.gemini`）、进程环境里带 `SSH_CONNECTION`，让语言服务把 token
 写成该目录下的文件，而不是机器上共享的那条 `gemini:antigravity` 凭据。主账号不改环境，
 继续用现有登录。旧版 VS Code 的「Antigravity IDE」与 2.x 独立版路径不同，本工具只支持后者。
+
+### 同步会话、共享会话、项目镜像
+
+这三个开关常被混为一谈，管的是三份不同的数据：
+
+| 开关 | 管什么 | 数据形态 | 适用 |
+|---|---|---|---|
+| 同步设置 | `settings.json` / `keybindings.json` / `tasks.json` / `argv.json` / `snippets` | 启动前复制，哈希保护（目标被改过就跳过） | Cursor |
+| 同步会话 | `state.vscdb` 里 7 个白名单 UI 状态键（最近项目、终端历史、MCP 快照…） | 启动前复制，目标非空则跳过 | Cursor |
+| 共享会话 | Antigravity 的 `conversations` / `brain` / `annotations` | junction 指向主账号同一份目录，实时双向 | Antigravity |
+| 项目镜像 | Antigravity 的 `.gemini\config\projects\*.json` | 从主账号单向复制，剥掉授权 | Antigravity |
+
+**共享会话不共享项目。** 会话数据在 `~/.gemini/antigravity`，项目定义在 `~/.gemini/config/projects`，
+是两棵独立的树。只挂 `conversations` 会造成一种错位：侧边栏有项目分组（名字来自共享的会话索引
+`conversation_summaries.db` 的 `project` 列），但「No Project」下拉里一个项目都选不到
+（它读的是本账号自己的 `config\projects` 目录）。
+
+项目镜像补的就是这个缺口：
+
+- 只复制身份字段 `id` / `name` / `projectResources`，**剥掉 `permissionGrants`** ——
+  否则 B 账号会继承 A 账号批准过的命令。
+- 跳过 `outside-of-project`、`default-cli-project` 和带 `sidecar` 的伪项目：它们没有文件夹，
+  在选择器里本来也不可选。
+- 账本 `projects-mirror.json` 记在每个账号的沙箱根下（文件名 → SHA256）。
+  目标文件被本账号改过（改名、换文件夹）就保留本账号版本，撤销时也不删。
+- 本账号已有指向同一文件夹的项目时不再复制一份。
+- 写入走临时文件 + 替换，避免 watcher 读到半个 json。
+- 只能在实例没运行时做；`Enable` 建完链接会顺带镜像，老账号则由启动前的 `EnsureProjects` 补。
 
 ## Codex 多账号
 

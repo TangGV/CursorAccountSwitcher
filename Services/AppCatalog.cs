@@ -102,7 +102,10 @@ public static class AppCatalog
         }
 
         var home = Path.GetFullPath(profile.HomeDir);
-        var realHome = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        // 用 SessionShare 的真实用户目录，而不是 Environment.GetFolderPath：
+        // 后者读 USERPROFILE 环境变量，切换器若在带沙箱环境的进程树里跑会算成沙箱路径，
+        // 于是「沙箱 == 真实 home」这个判断失效，副账号就被当成主账号、不加隔离参数。
+        var realHome = SessionShare.UserProfile;
         if (string.Equals(home.TrimEnd('\\'), realHome.TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
         {
             return null;

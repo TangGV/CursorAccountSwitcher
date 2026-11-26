@@ -127,6 +127,14 @@ public sealed class UiBridge
         "openDir" => OpenDir(ArgString(arg, "id")),
         "copyDir" => CopyDir(ArgString(arg, "id")),
         "openPrefs" => OpenPrefs(),
+        "getShareState" => GetShareState(),
+        "enableShare" => await SetShareAsync(ArgString(arg, "id"), enable: true),
+        "disableShare" => await SetShareAsync(ArgString(arg, "id"), enable: false),
+        "exportLogin" => await ExportLoginAsync(arg),
+        "pickLoginFile" => PickLoginFile(),
+        "importLogin" => await ImportLoginAsync(arg),
+        "copyLogin" => await CopyLoginAsync(arg),
+        "importLoginText" => await ImportLoginTextAsync(arg),
         _ => throw new InvalidOperationException($"未知方法：{method}"),
     };
 
@@ -153,6 +161,7 @@ public sealed class UiBridge
             supportsSync = true,
             syncSettings = _prefs.SyncSettingsFromMain,
             syncSession = _prefs.SyncSessionFromMain,
+            shareAntigravitySessions = _prefs.ShareAntigravitySessions,
             useClassicWindow = _prefs.UseClassicWindow,
             installPath = cursorInstall?.Path,
             installVersion = cursorInstall?.Version ?? "",
@@ -212,6 +221,8 @@ public sealed class UiBridge
                 _prefs.SyncSettingsFromMain = a.GetBoolean();
             if (arg.TryGetProperty("syncSession", out var b) && b.ValueKind is JsonValueKind.True or JsonValueKind.False)
                 _prefs.SyncSessionFromMain = b.GetBoolean();
+            if (arg.TryGetProperty("shareAntigravitySessions", out var share) && share.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                _prefs.ShareAntigravitySessions = share.GetBoolean();
             if (arg.TryGetProperty("useClassicWindow", out var c) && c.ValueKind is JsonValueKind.True or JsonValueKind.False)
                 _prefs.UseClassicWindow = c.GetBoolean();
             if (arg.TryGetProperty("activeApp", out var app) && app.ValueKind == JsonValueKind.String)
@@ -339,6 +350,7 @@ public sealed class UiBridge
         var isRunning = pids.Count > 0;
         // 进程在但窗口不可见：用户关掉的是窗口，应用还挂在托盘里。
         var isHidden = isRunning && !snapshot.HasVisibleWindow(pids);
+        var share = p.App == AppKind.Antigravity ? SessionShare.Inspect(p) : null;
 
         if (deep)
         {
@@ -375,6 +387,9 @@ public sealed class UiBridge
             membershipText = p.MembershipText,
             statusText = StatusText(p, isRunning, isHidden),
             dataDirExists = SafeExists(p.DataDir),
+            shareStatus = share?.Status,
+            shareBadge = share is null ? "" : SessionShare.BadgeText(share),
+            canShare = share?.Status is "off" or "partial",
             notice = notices.TryGetValue(p.Id, out var n)
                 ? new { title = n.Title, body = n.Body, at = n.Arrival.ToString("MM-dd HH:mm") }
                 : null,
@@ -538,6 +553,31 @@ public sealed class UiBridge
         catch (Exception ex)
         {
             throw new InvalidOperationException("创建数据目录失败：" + ex.Message);
+        }
+
+        // Antigravity 会话共享：开关打开时保证链接已就位。
+        // 先廉价地看一眼现状，只有确实需要变更时才付一次进程查询的开销——
+        // 换链接必须在实例没跑的时候做，否则应用还握着旧目录的句柄。
+        if (profile.App == AppKind.Antigravity && _prefs.ShareAntigravitySessions)
+        {
+            try
+            {
+                var share = SessionShare.Inspect(profile);
+                if (share.Status != "on"
+                    && !new RuntimeSnapshot().IsRunning(profile))
+                {
+                    SessionShare.Enable(profile);
+                }
+                else if (share.Status == "on" && share.ProjectsStatus != "on")
+                {
+                    // 链接早就建好的老账号不会再走 Enable，项目清单得单独补一次。
+                    SessionShare.EnsureProjects(profile, out _);
+                }
+            }
+            catch
+            {
+                // 共享失败按「用自己目录」处理，启动本身不受影响。
+            }
         }
 
         if (profile.IsMain) return;
@@ -802,6 +842,21 @@ public sealed class UiBridge
                          && d.ValueKind == JsonValueKind.True;
 
         var dataPath = AppCatalog.SandboxRoot(profile) ?? profile.DataDir;
+
+        // 先摘掉会话共享链接：junction 在递归删除时会被当成普通目录，
+        // 顺着链接就会删到主账号的会话数据。RemoveJunction 只摘链接不碰目标。
+        if (profile.App == AppKind.Antigravity && SessionShare.CanShare(profile, out _))
+        {
+            foreach (var name in SessionShare.Names)
+            {
+                var root = SessionShare.StoreRootFor(profile);
+                if (root is not null)
+                {
+                    ReparsePoint.RemoveJunction(Path.Combine(root, name));
+                }
+            }
+        }
+
         if (deleteData && SafeExists(dataPath))
         {
             try
@@ -838,6 +893,245 @@ public sealed class UiBridge
     {
         OpenPath(AppPrefs.RootDir);
         return new { ok = true };
+    }
+
+    // ---------------------------------------------------------------- 会话共享
+
+    /// <summary>返回所有 Antigravity 账号的共享状态，供界面标记。</summary>
+    private object GetShareState()
+    {
+        var items = _store.Profiles
+            .Where(p => p.App == AppKind.Antigravity)
+            .Select(p =>
+            {
+                var state = SessionShare.Inspect(p);
+                return new
+                {
+                    id = p.Id,
+                    name = p.Name,
+                    isMain = p.IsMain,
+                    status = state.Status,
+                    detail = state.Detail,
+                    badge = SessionShare.BadgeText(state),
+                    targetPath = state.TargetPath,
+                    linked = state.Linked,
+                    projectsStatus = state.ProjectsStatus,
+                    projectsMirrored = state.ProjectsMirrored,
+                };
+            })
+            .ToList();
+
+        return new
+        {
+            enabled = _prefs.ShareAntigravitySessions,
+            storeRoot = SessionShare.StoreRoot,
+            storeExists = SafeExists(SessionShare.StoreRoot),
+            sourceProjects = SafeExists(ProjectMirror.SourceRoot),
+            items,
+        };
+    }
+
+    /// <summary>
+    /// 打开 / 撤销某个 Antigravity 副账号的会话共享。
+    /// 必须先关掉实例：链接切换过程中应用正持有目录句柄，改完它会继续往旧路径写。
+    /// </summary>
+    private async Task<object?> SetShareAsync(string id, bool enable)
+    {
+        var profile = FindProfile(id);
+
+        if (profile.App != AppKind.Antigravity)
+        {
+            throw new InvalidOperationException("只有 Antigravity 账号支持会话共享。");
+        }
+
+        if (await Task.Run(() => new RuntimeSnapshot().IsRunning(profile)))
+        {
+            var verb = enable ? "开启" : "撤销";
+            throw new InvalidOperationException($"「{profile.Name}」正在运行，请先关闭它再{verb}会话共享。");
+        }
+
+        var result = await Task.Run(() => enable
+            ? SessionShare.Enable(profile)
+            : SessionShare.Disable(profile));
+
+        return new
+        {
+            message = result.Message,
+            state = new
+            {
+                status = result.State.Status,
+                detail = result.State.Detail,
+                badge = SessionShare.BadgeText(result.State),
+                linked = result.State.Linked,
+                projectsStatus = result.State.ProjectsStatus,
+                projectsMirrored = result.State.ProjectsMirrored,
+            },
+        };
+    }
+
+    // ---------------------------------------------------------------- 登录信息导出 / 还原
+
+    /// <summary>
+    /// 导出某个账号的登录信息。只读，运行中也能导（Antigravity 的运行实例可能正在续期 token，
+    /// 导出的是当前磁盘上的那一份，必要时重导一次即可）。
+    /// </summary>
+    private async Task<object?> ExportLoginAsync(JsonElement arg)
+    {
+        var profile = FindProfile(ArgString(arg, "id"));
+        var password = ArgString(arg, "password");
+
+        // 先把登录信息读出来再弹保存框：没登录时不该让用户白选一次路径。
+        LoginTransfer.Preview preview;
+        try
+        {
+            preview = await Task.Run(() => LoginTransfer.Capture(profile));
+        }
+        catch (Exception ex)
+        {
+            throw new InvalidOperationException(ex.Message);
+        }
+
+        var dialog = new Microsoft.Win32.SaveFileDialog
+        {
+            Title = $"导出「{profile.Name}」的登录信息",
+            FileName = LoginTransfer.SuggestedFileName(profile, preview.Email),
+            DefaultExt = ".json",
+            Filter = "登录信息 (*.json)|*.json|所有文件 (*.*)|*.*",
+            AddExtension = true,
+            OverwritePrompt = true,
+        };
+
+        if (dialog.ShowDialog(_window) != true)
+        {
+            return new { message = "" };
+        }
+
+        return await Task.Run(() =>
+        {
+            var header = LoginTransfer.Write(preview, dialog.FileName, password);
+            var how = header.Encrypted ? "已加密" : "未加密（注意保管）";
+            return (object)new
+            {
+                message = $"已导出 {header.Email ?? profile.Name} 到 {System.IO.Path.GetFileName(header.Path)}（{how}）",
+                path = header.Path,
+                encrypted = header.Encrypted,
+            };
+        });
+    }
+
+    /// <summary>选一个导出文件，只读表头用来在界面上确认「这是哪个应用、哪个邮箱」。</summary>
+    private object PickLoginFile()
+    {
+        var dialog = new Microsoft.Win32.OpenFileDialog
+        {
+            Title = "选择登录信息文件",
+            Filter = "登录信息 (*.json)|*.json|所有文件 (*.*)|*.*",
+            CheckFileExists = true,
+            Multiselect = false,
+        };
+
+        if (dialog.ShowDialog(_window) != true)
+        {
+            return new { message = "" };
+        }
+
+        var header = LoginTransfer.Inspect(dialog.FileName);
+        return new
+        {
+            path = header.Path,
+            fileName = System.IO.Path.GetFileName(header.Path),
+            app = header.App,
+            appLabel = header.AppLabel,
+            name = header.Name,
+            email = header.Email,
+            plan = header.Plan,
+            exportedAt = header.ExportedAt,
+            encrypted = header.Encrypted,
+        };
+    }
+
+    /// <summary>
+    /// 还原登录信息。必须先关掉这个账号的实例：Cursor 的 state.vscdb 和 Antigravity 的
+    /// token 文件都会被运行中的进程改写，边跑边写等于白写。
+    /// </summary>
+    private async Task<object?> ImportLoginAsync(JsonElement arg)
+    {
+        var profile = FindProfile(ArgString(arg, "id"));
+        var path = ArgString(arg, "path");
+        var password = ArgString(arg, "password");
+
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            throw new InvalidOperationException("没有选择文件。");
+        }
+
+        if (await Task.Run(() => new RuntimeSnapshot().IsRunning(profile)))
+        {
+            throw new InvalidOperationException($"「{profile.Name}」正在运行，请先关闭它再还原登录信息。");
+        }
+
+        var message = await Task.Run(() => LoginTransfer.Import(profile, path, password));
+        _store.Save();
+        return new { message };
+    }
+
+    /// <summary>
+    /// 把这个账号的 token 复制到剪贴板，换机器时直接粘贴即可。
+    /// Codex 给 auth.json 原文；Cursor / Antigravity 给导出文件同格式的明文 JSON。
+    /// </summary>
+    private async Task<object?> CopyLoginAsync(JsonElement arg)
+    {
+        var profile = FindProfile(ArgString(arg, "id"));
+
+        var (text, email, plan) = await Task.Run(() => LoginTransfer.ClipboardText(profile));
+
+        var who = email ?? profile.Name;
+        await _window.Dispatcher.InvokeAsync(() => Clipboard.SetText(text));
+
+        var kind = profile.App == AppKind.Codex ? "auth.json" : "登录信息";
+        var planText = string.IsNullOrWhiteSpace(plan) ? "" : $"（{plan!.ToUpperInvariant()}）";
+        return new
+        {
+            message = $"已复制 {who}{planText} 的{kind}，{text.Length} 字符",
+            email,
+            plan,
+            length = text.Length,
+            isRawAuthJson = profile.App == AppKind.Codex,
+        };
+    }
+
+    /// <summary>
+    /// 从剪贴板还原登录信息。text 省略时直接读系统剪贴板，
+    /// 这样换机器后复制一段 auth.json 就能粘进来，不用先存成文件。
+    /// </summary>
+    private async Task<object?> ImportLoginTextAsync(JsonElement arg)
+    {
+        var profile = FindProfile(ArgString(arg, "id"));
+        var password = ArgString(arg, "password");
+        var text = ArgString(arg, "text");
+
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            text = await _window.Dispatcher.InvokeAsync(() =>
+            {
+                try { return Clipboard.ContainsText() ? Clipboard.GetText() : ""; }
+                catch { return ""; }
+            });
+        }
+
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            throw new InvalidOperationException("剪贴板里没有文本。");
+        }
+
+        if (await Task.Run(() => new RuntimeSnapshot().IsRunning(profile)))
+        {
+            throw new InvalidOperationException($"「{profile.Name}」正在运行，请先关闭它再还原登录信息。");
+        }
+
+        var message = await Task.Run(() => LoginTransfer.ImportText(profile, text, password));
+        _store.Save();
+        return new { message };
     }
 
     private static void OpenPath(string path)

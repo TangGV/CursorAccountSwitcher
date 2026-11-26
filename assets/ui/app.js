@@ -43,6 +43,7 @@ window.__updateList = function (json) {
       const prev = accounts[i];
       return !!a.isRunning === !!prev.isRunning
         && !!a.isHidden === !!prev.isHidden
+        && (a.shareBadge || '') === (prev.shareBadge || '')
         && (a.notice ? a.notice.title : '') === (prev.notice ? prev.notice.title : '')
         && (a.notice ? a.notice.at : '') === (prev.notice ? prev.notice.at : '');
     });
@@ -97,7 +98,7 @@ window.__resolve = function (payloadJson) {
 // ---------------------------------------------------------------- 状态
 let accounts = [];
 let prefs = {};
-let settings = { activeApp: 'cursor', useClassicWindow: false, syncSettings: true, syncSession: true };
+let settings = { activeApp: 'cursor', useClassicWindow: false, syncSettings: true, syncSession: true, shareAntigravitySessions: false };
 let lastMenuAnchor = null;
 let menuAccountId = null;
 
@@ -180,6 +181,9 @@ function cardHtml(a) {
     ? `<span class="tag plan">${escapeHtml(a.membershipText)}</span>`
     : '';
   const defTag = a.isMain ? '<span class="tag default">默认</span>' : '';
+  const shareTag = a.shareBadge
+    ? `<span class="tag share" title="与主账号共用同一份会话目录">${escapeHtml(a.shareBadge)}</span>`
+    : '';
 
   // 运行中（含窗口已被关到后台）给「打开 / 重启 / 关闭」，未运行时只留「启动」。
   const buttons = a.isRunning
@@ -216,7 +220,7 @@ function cardHtml(a) {
       <div class="info">
         <div class="title-row">
           <span class="name" title="${escapeHtml(a.name)}">${escapeHtml(a.name)}</span>
-          ${defTag}${planTag}
+          ${defTag}${planTag}${shareTag}
         </div>
         <div class="email" title="${escapeHtml(a.displayEmail)}">${escapeHtml(a.displayEmail)}</div>
         <div class="status"><span class="dot"></span><span>${escapeHtml(a.statusText)}</span></div>
@@ -270,6 +274,7 @@ async function loadSettings() {
   settings = await host('getSettings');
   $('prefSyncSettings').checked = !!settings.syncSettings;
   $('prefSyncSession').checked = !!settings.syncSession;
+  $('prefShareSessions').checked = !!settings.shareAntigravitySessions;
   $('prefEditorMode').checked = !!settings.useClassicWindow;
   renderSubtitle();
 }
@@ -284,7 +289,13 @@ function openMenu(accountId, anchorEl) {
   lastMenuAnchor = anchorEl;
 
   // 只显示适用的项
-  const states = { running: a.isRunning, idle: !a.isRunning, removable: !a.isMain };
+  const states = {
+    running: a.isRunning,
+    idle: !a.isRunning,
+    removable: !a.isMain,
+    shareable: !!a.canShare && !a.isRunning,
+    shared: a.shareStatus === 'on' || a.shareStatus === 'partial',
+  };
   menu.querySelectorAll('[data-when]').forEach((el) => {
     el.hidden = !states[el.dataset.when];
   });
@@ -309,10 +320,12 @@ function closeMenu() {
 
 // ---------------------------------------------------------------- 弹窗
 let modalResolve = null;
+let modalAllowEmpty = false;
 
-function showModal({ title, desc, value, placeholder, okText = '确定', choices }) {
+function showModal({ title, desc, value, placeholder, okText = '确定', choices, allowEmpty = false, secret = false }) {
   return new Promise((resolve) => {
     modalResolve = resolve;
+    modalAllowEmpty = allowEmpty;
     $('modalTitle').textContent = title;
 
     const descEl = $('modalDesc');
@@ -337,6 +350,7 @@ function showModal({ title, desc, value, placeholder, okText = '确定', choices
       });
     } else {
       input.hidden = false;
+      input.type = secret ? 'password' : 'text';
       bodyEl.hidden = true;
       bodyEl.innerHTML = '';
       input.value = value || '';
@@ -424,6 +438,25 @@ document.addEventListener('click', async (e) => {
       await doRename(account);
       break;
 
+    case 'copyLogin':
+      closeMenu();
+      await doCopyLogin(account);
+      break;
+
+    case 'importLoginText':
+      closeMenu();
+      await doImportLoginText(account);
+      break;
+
+    case 'exportLogin':
+      closeMenu();
+      await doExportLogin(account);
+      break;
+    case 'importLogin':
+      closeMenu();
+      await doImportLogin(account);
+      break;
+
     case 'openDir':
       closeMenu();
       await run('openDir', () => host('openDir', { id }), '已打开数据目录');
@@ -432,6 +465,16 @@ document.addEventListener('click', async (e) => {
     case 'copyDir':
       closeMenu();
       await run('copyDir', () => host('copyDir', { id }), '路径已复制到剪贴板');
+      break;
+
+    case 'enableShare':
+      closeMenu();
+      await doShare(account, true);
+      break;
+
+    case 'disableShare':
+      closeMenu();
+      await doShare(account, false);
       break;
 
     case 'remove':
@@ -482,6 +525,45 @@ $('prefSyncSession').addEventListener('change', async (e) => {
   await host('setSettings', { syncSettings: settings.syncSettings, syncSession: settings.syncSession });
 });
 
+// Antigravity 会话共享：一个总开关，所有副账号一起生效。
+// 逐个账号下发，运行中的跳过并提示；失败不影响其它账号。
+$('prefShareSessions').addEventListener('change', async (e) => {
+  const on = e.target.checked;
+  settings.shareAntigravitySessions = on;
+  await host('setSettings', {
+    syncSettings: settings.syncSettings,
+    syncSession: settings.syncSession,
+    shareAntigravitySessions: on,
+  });
+
+  const targets = accounts.filter((a) => a.app === 'antigravity' && !a.isMain);
+  if (!targets.length) {
+    toast(on ? '已开启共享，添加 Antigravity 副账号后生效' : '已关闭共享');
+    return;
+  }
+
+  const method = on ? 'enableShare' : 'disableShare';
+  const busy = [];
+  const failed = [];
+  for (const a of targets) {
+    if (a.isRunning) { busy.push(a.name); continue; }
+    try {
+      await host(method, { id: a.id });
+    } catch (err) {
+      failed.push(`${a.name}：${err.message || err}`);
+    }
+  }
+
+  await refresh(true);
+  if (failed.length) {
+    toast(failed[0], true);
+  } else if (busy.length) {
+    toast(`${on ? '已开启' : '已关闭'}；${busy.join('、')} 正在运行，关闭后自动生效`);
+  } else {
+    toast(on ? '已开启会话共享，副账号现在能看到的会话和主账号一致' : '已关闭会话共享');
+  }
+});
+
 $('prefEditorMode').addEventListener('change', async (e) => {
   settings.useClassicWindow = e.target.checked;
   await host('setSettings', {
@@ -498,7 +580,7 @@ $('modalOk').addEventListener('click', () => {
   const input = $('modalInput');
   if (input.hidden) { closeModal({ choice: modalChoice() }); return; }
   const v = input.value.trim();
-  if (!v) { input.focus(); return; }
+  if (!v && !modalAllowEmpty) { input.focus(); return; }
   closeModal({ text: v });
 });
 $('modal').addEventListener('click', (e) => {
@@ -649,6 +731,39 @@ async function doRename(account) {
   }
 }
 
+// 会话共享：单个账号立即生效。运行中的实例不允许切换目录（它正持有句柄）。
+async function doShare(account, enable) {
+  if (!account) return;
+
+  if (account.isRunning) {
+    toast(`「${account.name}」正在运行，先关闭它再${enable ? '开启' : '撤销'}共享。`, true);
+    return;
+  }
+
+  const desc = enable
+    ? '这个账号的 conversations 和 brain 目录会指向主账号的那一份，之后两边看到的是同一批会话。\n'
+      + '窗口、登录、权限和额度仍然各自独立。\n'
+      + '如果这个账号已经有自己的会话，会改名成 *.bak-时间戳 保留，不会合并也不会删除。'
+    : '摘掉指向主账号的链接，这个账号恢复用自己独立的会话目录。\n'
+      + '如果之前留下过 *.bak-时间戳 的备份目录，会还原成原目录。';
+
+  const r = await showModal({
+    title: `${enable ? '开启' : '撤销'}「${account.name}」的会话共享？`,
+    desc,
+    choices: [{ label: enable ? '开启共享' : '撤销共享' }, { label: '取消' }],
+    okText: '继续',
+  });
+  if (!r || r.choice !== 0) return;
+
+  try {
+    const res = await host(enable ? 'enableShare' : 'disableShare', { id: account.id });
+    if (res && res.message) toast(res.message);
+    await refresh(true);
+  } catch (err) {
+    toast(String(err.message || err), true);
+  }
+}
+
 async function doRemove(account) {
   if (!account) return;
 
@@ -688,6 +803,126 @@ function suggestName() {
   }
   return '新账号';
 }
+
+// ---------------------------------------------------------------- 登录信息导出 / 还原
+
+// ---------------------------------------------------------------- 复制 / 粘贴登录信息
+
+// 复制：Codex 直接给 auth.json 原文，别的是导出文件同格式的明文 JSON。
+// 换机器时把这段贴成 .codex\auth.json，或用下面的「从剪贴板还原」贴回来。
+async function doCopyLogin(account) {
+  if (!account) return;
+  if (!account.hasLogin) {
+    toast(`「${account.name}」还没有登录信息。先启动并登录一次。`, true);
+    return;
+  }
+  await run('copyLogin', async () => {
+    const res = await host('copyLogin', { id: account.id });
+    toast((res && res.message) || '登录信息已复制到剪贴板');
+  });
+}
+
+// 还原：从系统剪贴板读（也支持直接传 text），确认后写入。
+async function doImportLoginText(account) {
+  if (!account) return;
+
+  if (account.isRunning) {
+    toast(`「${account.name}」正在运行，先关闭它再还原。`, true);
+    return;
+  }
+
+  const isCodex = (account.app || 'cursor') === 'codex';
+  const ok = await showModal({
+    title: `从剪贴板还原到「${account.name}」？`,
+    desc: isCodex
+      ? '剪贴板里应该是 auth.json 的内容（Codex 的「复制登录信息」给的就是它），或本工具导出的登录信息。'
+      : '剪贴板里应该是本工具「复制登录信息」得到的内容。',
+    choices: [{ label: '还原' }, { label: '取消' }],
+    okText: '继续',
+  });
+  if (!ok || ok.choice !== 0) return;
+
+  await run('importLoginText', async () => {
+    const res = await host('importLoginText', { id: account.id });
+    if (res && res.message) toast(res.message);
+    await refresh(true);
+  });
+}
+
+// 导出：先问要不要设密码（留空就是明文），再让用户选保存位置。
+async function doExportLogin(account) {
+  if (!account) return;
+
+  const r = await showModal({
+    title: `导出「${account.name}」的登录信息`,
+    desc: '文件里是明文 token，可以还原到另一台机器上免登录使用。'
+      + '\n设一个密码会用 AES-GCM 加密，不设则明文保存——明文文件谁拿到谁就能登录这个账号。',
+    placeholder: '密码（留空 = 不加密）',
+    okText: '继续导出',
+    allowEmpty: true,
+    secret: true,
+  });
+  if (!r) return;
+
+  await run('exportLogin', async () => {
+    const res = await host('exportLogin', { id: account.id, password: r.text });
+    if (res && res.message) toast(res.message);
+  });
+}
+
+// 还原：先选文件 → 读表头确认是哪个应用/邮箱 → 需要密码就问 → 写进去。
+async function doImportLogin(account) {
+  if (!account) return;
+
+  if (account.isRunning) {
+    toast(`「${account.name}」正在运行，先关闭它再还原。`, true);
+    return;
+  }
+
+  let picked;
+  try {
+    picked = await host('pickLoginFile');
+  } catch (err) {
+    toast(String(err.message || err), true);
+    return;
+  }
+  if (!picked || !picked.path) return;
+
+  const appKey = account.app || 'cursor';
+  if (picked.app !== appKey) {
+    toast(`这是 ${picked.appLabel} 的登录信息，不能还原到 ${appKey} 的账号。`, true);
+    return;
+  }
+
+  const ok = await showModal({
+    title: `还原到「${account.name}」？`,
+    desc: `${picked.appLabel} · ${picked.email || '未知邮箱'}${picked.plan ? ' · ' + picked.plan : ''}`
+      + `\n导出于 ${picked.exportedAt || '未知时间'}${picked.encrypted ? '（已加密）' : '（未加密）'}`
+      + `\n当前这个账号的登录信息会被覆盖。`,
+    choices: [{ label: '还原' }, { label: '取消' }],
+    okText: '继续',
+  });
+  if (!ok || ok.choice !== 0) return;
+
+  let password = '';
+  if (picked.encrypted) {
+    const pwd = await showModal({
+      title: '输入导出时设置的密码',
+      placeholder: '密码',
+      okText: '还原',
+      secret: true,
+    });
+    if (!pwd) return;
+    password = pwd.text;
+  }
+
+  await run('importLogin', async () => {
+    const res = await host('importLogin', { id: account.id, path: picked.path, password });
+    if (res && res.message) toast(res.message);
+    await refresh(true);
+  });
+}
+
 
 // ---------------------------------------------------------------- 启动
 renderSkeleton();

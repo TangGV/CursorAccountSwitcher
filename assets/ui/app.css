@@ -293,6 +293,13 @@ html, body {
   border: 1px solid rgba(110, 155, 255, 0.24);
 }
 
+/* 会话共享标记：和「订阅」区分开，用偏青绿表示「目录挂在一起」 */
+.tag.share {
+  background: rgba(47, 179, 138, 0.16);
+  color: #5FD6AE;
+  border: 1px solid rgba(47, 179, 138, 0.26);
+}
+
 .email {
   margin-top: 4px;
   font-size: 12px;

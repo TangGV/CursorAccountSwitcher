@@ -7,7 +7,7 @@ namespace CursorAccountSwitcher.Services;
 public sealed class AppPrefs
 {
     /// <summary>配置格式版本。用于把旧版本的默认值迁移到新默认值。</summary>
-    private const int CurrentSchema = 2;
+    private const int CurrentSchema = 3;
 
     /// <summary>切换器自己的配置根目录。</summary>
     public static string RootDir { get; } = Path.Combine(
@@ -27,6 +27,14 @@ public sealed class AppPrefs
 
     /// <summary>启动前把主账号的最近项目、终端历史等会话类 UI 状态同步过去。</summary>
     public bool SyncSessionFromMain { get; set; } = true;
+
+    /// <summary>
+    /// Antigravity：让所有副账号与主账号共用同一份会话目录（conversations / brain）。
+    ///
+    /// 默认关。开启后副账号的会话目录变成 junction，指向主账号的 .gemini\antigravity 下同名目录，
+    /// 会话索引由每个实例自己盯目录对账，不需要合并。窗口、登录、权限、额度仍然各自独立。
+    /// </summary>
+    public bool ShareAntigravitySessions { get; set; }
 
     /// <summary>
     /// 用编辑器窗口（--classic）启动，而不是 Agent 面板（--glass）。
@@ -68,13 +76,14 @@ public sealed class AppPrefs
     /// 旧版本（SchemaVersion 0）把「用编辑器窗口」写成了默认 true，
     /// 那时候是因为 glass 模式在旧版 Cursor 上有卡死问题。
     /// 新版默认改用 Agent 面板，这里把它纠正过来一次。
+    ///
+    /// Schema 3 新增 Antigravity 会话共享，默认关，不需要迁移已有数据。
     /// </summary>
     private static AppPrefs Migrate(AppPrefs loaded)
     {
-        if (loaded.SchemaVersion < CurrentSchema)
+        if (loaded.SchemaVersion < 2)
         {
             loaded.UseClassicWindow = false;
-            loaded.SchemaVersion = CurrentSchema;
             loaded.Save();
         }
 
