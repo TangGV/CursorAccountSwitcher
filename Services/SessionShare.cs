@@ -179,20 +179,24 @@ public static class SessionShare
 
         var notes = new List<string>();
 
-        // annotations 在留档前先把「主账号还没有的已读记录」补进共享目录，
-        // 否则这些会话（大多在各自 .bak 里，主账号本来就没见过）会重新变成未读。
+        // 在真实目录改名留档之前，先把主账号里还没有的会话、产物和已读状态补进共享目录，
+        // 避免开启共享后副账号原有会话「消失」在 .bak 里或重新变成未读。原目录仍改名留档，撤销时完整还原。
         var changed = ShareLinks.Link(root, StoreRoot, SharedNames, notes, (name, link, target) =>
         {
-            if (name != "annotations")
+            var merged = AntigravitySessionSync.MergeSubDir(name, link, target, notes);
+            if (merged <= 0)
             {
                 return;
             }
 
-            var merged = MergeAnnotations(link, target);
-            if (merged > 0)
+            var label = name switch
             {
-                notes.Add($"补进 {merged} 条已读记录");
-            }
+                "conversations" => $"并入 {merged} 个原有会话",
+                "brain" => $"并入 {merged} 个产物目录",
+                "annotations" => $"补进 {merged} 条已读记录",
+                _ => $"并入 {merged} 项 {name}",
+            };
+            notes.Add(label);
         });
 
         var ok = Inspect(profile).Status == "on";
@@ -309,59 +313,5 @@ public static class SessionShare
         {
             notes.Add("项目清单同步失败：" + ex.Message);
         }
-    }
-
-    // ------------------------------------------------------------------ 内部
-
-    /// <summary>
-    /// 把这个账号已有的 annotations 补进共享目录，只补目标里没有的。
-    ///
-    /// 为什么需要：会话共享之后，副账号原来那些会话（现在躺在 .bak 里）大多不是主账号产生的，
-    /// 主账号的 annotations 里根本没有它们。直接挂链接等于把这些「已读」事实丢掉，
-    /// 界面上会重新变回未读点——正是用户抱怨的那个现象。
-    ///
-    /// 只写不覆盖：目标已存在同名文件时一律跳过，主账号自己的已读状态永不被副账号篡改。
-    /// </summary>
-    private static int MergeAnnotations(string sourceDir, string targetDir)
-    {
-        var merged = 0;
-
-        if (!Directory.Exists(sourceDir))
-        {
-            return 0;
-        }
-
-        Directory.CreateDirectory(targetDir);
-
-        foreach (var source in Directory.GetFiles(sourceDir, "*.pbtxt"))
-        {
-            var name = Path.GetFileName(source);
-            var dest = Path.Combine(targetDir, name);
-
-            try
-            {
-                if (File.Exists(dest))
-                {
-                    continue; // 主账号已有这条记录，保留它的
-                }
-
-                // 只认能读出来、且带 last_user_view_time 的：没有这个字段的 pbtxt
-                // 等于「从没看过」，搬过去也没有已读语义，反而会覆盖时间。
-                var text = File.ReadAllText(source);
-                if (!text.Contains("last_user_view_time", StringComparison.Ordinal))
-                {
-                    continue;
-                }
-
-                File.Copy(source, dest, overwrite: false);
-                merged++;
-            }
-            catch
-            {
-                // 单条失败不影响整体，下次开共享还会再试。
-            }
-        }
-
-        return merged;
     }
 }

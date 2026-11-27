@@ -44,6 +44,15 @@ public sealed class AccountProfile
     /// <summary>订阅类型（free / pro / ultra 等），仅作展示。</summary>
     public string? Membership { get; set; }
 
+    /// <summary>是否置顶到同应用分组前排。</summary>
+    public bool Pinned { get; set; }
+
+    /// <summary>用户自定义简短备注/标签（例如「主力 Ultra」「备用号」）。</summary>
+    public string? Note { get; set; }
+
+    /// <summary>同应用内的自定义排序号（越小越靠前）。</summary>
+    public int SortOrder { get; set; }
+
     [JsonIgnore]
     public string DisplayEmail => string.IsNullOrWhiteSpace(CachedEmail) ? "尚未登录" : CachedEmail!;
 

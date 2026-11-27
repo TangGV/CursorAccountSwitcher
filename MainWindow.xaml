@@ -3,16 +3,16 @@
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:wv2="clr-namespace:Microsoft.Web.WebView2.Wpf;assembly=Microsoft.Web.WebView2.Wpf"
         Title="账号切换器"
-        Height="640" Width="720"
-        MinHeight="480" MinWidth="640"
+        Height="740" Width="1080"
+        MinHeight="500" MinWidth="680"
         WindowStartupLocation="CenterScreen"
-        Background="#FF1A1A1C"
+        Background="#FF0B0E14"
         UseLayoutRounding="True"
         TextOptions.TextFormattingMode="Display"
         Icon="assets/app.ico"
         FontFamily="Microsoft YaHei UI, Segoe UI">
 
     <Grid Margin="0">
-        <wv2:WebView2 x:Name="Browser" DefaultBackgroundColor="#FF1A1A1C" />
+        <wv2:WebView2 x:Name="Browser" DefaultBackgroundColor="#FF0B0E14" />
     </Grid>
 </Window>

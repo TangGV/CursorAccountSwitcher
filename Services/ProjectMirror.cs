@@ -44,6 +44,12 @@ public static class ProjectMirror
     private static readonly UTF8Encoding Utf8NoBom = new(false);
 
     /// <summary>
+    /// 串行化 Sync / Disable：实时监听（ProjectMirrorWatcher）、手动点击同步与启动前同步
+    /// 可能在不同线程触发，加锁避免同时读写同一份账本或 .tmp 临时文件。
+    /// </summary>
+    private static readonly object SyncGate = new();
+
+    /// <summary>
     /// 主账号的项目定义目录，唯一事实源。
     ///
     /// 走 SessionShare.UserProfile 而不是 Environment.SpecialFolder.UserProfile：
@@ -139,6 +145,14 @@ public static class ProjectMirror
     ///         主账号删掉的跟着删。本账号改过的镜像文件、本账号自己建的同名文件一律不动。
     /// </summary>
     public static MirrorResult Sync(AccountProfile profile, ICollection<string> notes)
+    {
+        lock (SyncGate)
+        {
+            return SyncCore(profile, notes);
+        }
+    }
+
+    private static MirrorResult SyncCore(AccountProfile profile, ICollection<string> notes)
     {
         var target = TargetRootFor(profile);
         var manifestPath = ManifestPathFor(profile);
@@ -354,6 +368,14 @@ public static class ProjectMirror
     /// 撤销镜像：只删内容仍与账本一致的文件；被本账号改过的一律留下并提示。
     /// </summary>
     public static MirrorResult Disable(AccountProfile profile, ICollection<string> notes)
+    {
+        lock (SyncGate)
+        {
+            return DisableCore(profile, notes);
+        }
+    }
+
+    private static MirrorResult DisableCore(AccountProfile profile, ICollection<string> notes)
     {
         var target = TargetRootFor(profile);
         var manifestPath = ManifestPathFor(profile);

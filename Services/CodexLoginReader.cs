@@ -8,6 +8,71 @@ public static class CodexLoginReader
 {
     public sealed record LoginInfo(string? Email, string? Plan);
 
+    /// <summary>
+    /// 读取 auth.json 中的 chatgpt account_id（用于离线关联 state_5.sqlite 的 creator_account_id）。
+    /// 不返回任何 token 原文。
+    /// </summary>
+    public static string? ReadAccountId(string codexHome)
+    {
+        var path = Path.Combine(codexHome, "auth.json");
+        if (!File.Exists(path))
+        {
+            return null;
+        }
+
+        try
+        {
+            using var stream = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+            using var doc = JsonDocument.Parse(stream);
+            if (!doc.RootElement.TryGetProperty("tokens", out var tokens)
+                || tokens.ValueKind != JsonValueKind.Object)
+            {
+                return null;
+            }
+
+            if (tokens.TryGetProperty("account_id", out var acctEl)
+                && acctEl.ValueKind == JsonValueKind.String)
+            {
+                var id = acctEl.GetString()?.Trim();
+                if (!string.IsNullOrWhiteSpace(id))
+                {
+                    return id;
+                }
+            }
+
+            foreach (var name in new[] { "id_token", "access_token" })
+            {
+                if (!tokens.TryGetProperty(name, out var tokenEl) || tokenEl.ValueKind != JsonValueKind.String)
+                {
+                    continue;
+                }
+
+                using var claims = ReadClaims(tokenEl.GetString());
+                if (claims is null)
+                {
+                    continue;
+                }
+
+                if (claims.RootElement.TryGetProperty("https://api.openai.com/auth", out var auth)
+                    && auth.ValueKind == JsonValueKind.Object
+                    && auth.TryGetProperty("chatgpt_account_id", out var nested)
+                    && nested.ValueKind == JsonValueKind.String)
+                {
+                    var id = nested.GetString()?.Trim();
+                    if (!string.IsNullOrWhiteSpace(id))
+                    {
+                        return id;
+                    }
+                }
+            }
+        }
+        catch
+        {
+        }
+
+        return null;
+    }
+
     public static LoginInfo Read(string codexHome)
     {
         var path = Path.Combine(codexHome, "auth.json");

@@ -7,7 +7,7 @@ namespace CursorAccountSwitcher.Services;
 public sealed class AppPrefs
 {
     /// <summary>配置格式版本。用于把旧版本的默认值迁移到新默认值。</summary>
-    private const int CurrentSchema = 4;
+    private const int CurrentSchema = 5;
 
     /// <summary>切换器自己的配置根目录。</summary>
     public static string RootDir { get; } = Path.Combine(
@@ -27,6 +27,22 @@ public sealed class AppPrefs
 
     /// <summary>启动前把主账号的最近项目、终端历史等会话类 UI 状态同步过去。</summary>
     public bool SyncSessionFromMain { get; set; } = true;
+
+    /// <summary>启动非主账号前，把主账号的 MCP / Skills / 规则同步到 Codex 与 Antigravity 副账号（哈希保护，不碰授权）。</summary>
+    public bool SyncToolConfigsFromMain { get; set; } = true;
+
+    /// <summary>点击关闭按钮时最小化到系统托盘，保持后台项目监听与离线用量记录运行。</summary>
+    public bool MinimizeToTray { get; set; } = true;
+
+    /// <summary>注册全局热键 Ctrl+Alt+Space 随时呼出或隐藏切换器。</summary>
+    public bool GlobalHotkeyEnabled { get; set; } = true;
+
+    /// <summary>记住窗口尺寸与位置。</summary>
+    public double? WindowLeft { get; set; }
+    public double? WindowTop { get; set; }
+    public double? WindowWidth { get; set; }
+    public double? WindowHeight { get; set; }
+    public bool WindowMaximized { get; set; }
 
     /// <summary>
     /// Antigravity：让所有副账号与主账号共用同一份会话目录（conversations / brain）。
@@ -55,6 +71,9 @@ public sealed class AppPrefs
 
     /// <summary>界面当前选中的应用：cursor 或 antigravity。</summary>
     public string ActiveApp { get; set; } = "cursor";
+
+    /// <summary>界面主题：dark（深色）或 light（亮色）。</summary>
+    public string Theme { get; set; } = "dark";
 
     public static AppPrefs Load()
     {

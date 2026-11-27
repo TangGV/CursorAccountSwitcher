@@ -1,4 +1,5 @@
 using System.Windows;
+using CursorAccountSwitcher.Services;
 
 namespace CursorAccountSwitcher;
 
@@ -9,17 +10,37 @@ public partial class App : Application
     private const string MutexName = @"Local\CursorAccountSwitcher.SingleInstance";
 
     private Mutex? _mutex;
+    private SingleInstanceBridge? _wakeBridge;
+
+    public static bool StartMinimized { get; private set; }
 
     protected override void OnStartup(StartupEventArgs e)
     {
+        StartMinimized = e.Args.Any(a => string.Equals(a, "--minimized", StringComparison.OrdinalIgnoreCase));
+
         _mutex = new Mutex(true, MutexName, out var isFirstInstance);
         if (!isFirstInstance)
         {
-            MessageBox.Show("Cursor 账号切换器已经在运行了。", "Cursor 账号切换器",
-                MessageBoxButton.OK, MessageBoxImage.Information);
+            if (!SingleInstanceBridge.SignalExistingInstance())
+            {
+                MessageBox.Show("多账号工作台已经在运行了。", "多账号工作台",
+                    MessageBoxButton.OK, MessageBoxImage.Information);
+            }
+
             Shutdown();
             return;
         }
+
+        _wakeBridge = SingleInstanceBridge.StartListening(() =>
+        {
+            Dispatcher.BeginInvoke(() =>
+            {
+                if (Current?.MainWindow is MainWindow mw)
+                {
+                    mw.ShowAndFocus();
+                }
+            });
+        });
 
         DispatcherUnhandledException += (_, args) =>
         {
@@ -32,6 +53,7 @@ public partial class App : Application
 
     protected override void OnExit(ExitEventArgs e)
     {
+        _wakeBridge?.Dispose();
         _mutex?.Dispose();
         base.OnExit(e);
     }

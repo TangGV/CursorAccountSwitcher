@@ -31,6 +31,84 @@ public static class CodexShare
     /// <summary>主账号的 sqlite_home：config.toml 顶层配了就用它，否则就是 CODEX_HOME 本身。</summary>
     public static string SqliteHome => ReadSqliteHome(Path.Combine(MainHome, "config.toml")) ?? MainHome;
 
+    public sealed record CodexSyncResult(
+        int Files,
+        int Threads,
+        int Trusted,
+        bool AlreadyShared,
+        IReadOnlyList<string> Notes);
+
+    /// <summary>某个 Codex 账号当前实际使用的会话库目录（共享中则为主账号的 SqliteHome）。</summary>
+    public static string SqliteHomeFor(AccountProfile profile)
+    {
+        if (profile.IsMain || Inspect(profile).Status == "on")
+        {
+            return Path.GetFullPath(SqliteHome);
+        }
+
+        var home = Path.GetFullPath(profile.DataDir);
+        return ReadSqliteHome(Path.Combine(home, "config.toml")) ?? home;
+    }
+
+    /// <summary>
+    /// 点击同步：把 source 的新会话与信任工作区增量合并到 target（只增不改）。
+    /// 若两边已经共享同一份会话库，则跳过合并、只补工作区信任。调用方负责确认 target 没在运行。
+    /// </summary>
+    public static CodexSyncResult SyncBetween(AccountProfile source, AccountProfile target)
+    {
+        if (source.App != AppKind.Codex || target.App != AppKind.Codex)
+        {
+            throw new InvalidOperationException("只能在 Codex 账号之间同步。");
+        }
+
+        if (string.Equals(source.Id, target.Id, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("来源账号和目标账号不能是同一个。");
+        }
+
+        var srcHome = Path.GetFullPath(source.IsMain ? MainHome : source.DataDir);
+        var dstHome = Path.GetFullPath(target.IsMain ? MainHome : target.DataDir);
+        var srcSqlite = SqliteHomeFor(source);
+        var dstSqlite = SqliteHomeFor(target);
+
+        var notes = new List<string>();
+        var alreadyShared = ShareLinks.PathsEqual(srcSqlite, dstSqlite);
+
+        var files = 0;
+        var threads = 0;
+        if (!alreadyShared)
+        {
+            var merged = CodexThreadMerge.Merge(
+                srcHome, srcSqlite, dstHome, dstSqlite, notes, allowLinkedSource: true);
+            files = merged.Files;
+            threads = merged.Threads;
+        }
+
+        var trusted = SyncTrustBetween(srcHome, dstHome);
+        return new CodexSyncResult(files, threads, trusted, alreadyShared, notes);
+    }
+
+    public static string FormatSyncSummary(CodexSyncResult r)
+    {
+        var parts = new List<string>();
+        if (r.Threads > 0) parts.Add($"合并了 {r.Threads} 个会话");
+        else if (r.Files > 0) parts.Add($"补齐了 {r.Files} 个会话文件");
+        if (r.Trusted > 0) parts.Add($"补充 {r.Trusted} 个工作区信任");
+
+        var text = parts.Count > 0
+            ? string.Join("，", parts)
+            : r.AlreadyShared
+                ? "会话已实时共享，工作区信任也已是最新。"
+                : "没有发现需要同步的新会话或工作区信任。";
+
+        if (r.Notes.Count > 0)
+        {
+            text += "（" + string.Join("；", r.Notes) + "）";
+        }
+
+        return text;
+    }
+
     public static bool CanShare(AccountProfile profile, out string reason)
     {
         reason = "";
@@ -195,9 +273,20 @@ public static class CodexShare
             return 0;
         }
 
+        return SyncTrustBetween(MainHome, Path.GetFullPath(profile.DataDir));
+    }
+
+    /// <summary>把 sourceHome 信任过的工作区补进 targetHome 的 config.toml（只追加、不覆盖已有条目）。</summary>
+    public static int SyncTrustBetween(string sourceHome, string targetHome)
+    {
+        if (ShareLinks.PathsEqual(sourceHome, targetHome))
+        {
+            return 0;
+        }
+
         try
         {
-            var mainConfig = Path.Combine(MainHome, "config.toml");
+            var mainConfig = Path.Combine(sourceHome, "config.toml");
             if (!File.Exists(mainConfig))
             {
                 return 0;
@@ -209,7 +298,7 @@ public static class CodexShare
                 return 0;
             }
 
-            var subConfig = Path.Combine(Path.GetFullPath(profile.DataDir), "config.toml");
+            var subConfig = Path.Combine(targetHome, "config.toml");
             var text = File.Exists(subConfig) ? File.ReadAllText(subConfig) : "";
             var known = ProjectKeys(text.Split('\n'));
 

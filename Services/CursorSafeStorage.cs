@@ -104,12 +104,11 @@ public static class CursorSafeStorage
         }
 
         var fresh = RandomNumberGenerator.GetBytes(KeySize);
-        var wrapped = new byte[DpapiTag.Length + 1];
-        Encoding.ASCII.GetBytes(DpapiTag).CopyTo(wrapped, 0);
+        var prefix = Encoding.ASCII.GetBytes(DpapiTag);
         var protectedKey = Dpapi.Protect(fresh);
-        var blob = new byte[wrapped.Length + protectedKey.Length];
-        wrapped.CopyTo(blob, 0);
-        protectedKey.CopyTo(blob, wrapped.Length);
+        var blob = new byte[prefix.Length + protectedKey.Length];
+        prefix.CopyTo(blob, 0);
+        protectedKey.CopyTo(blob, prefix.Length);
 
         crypt["encrypted_key"] = Convert.ToBase64String(blob);
         File.WriteAllText(path, root.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));

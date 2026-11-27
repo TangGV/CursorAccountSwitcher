@@ -14,7 +14,7 @@ namespace CursorAccountSwitcher;
 /// WebView2 界面与本地服务之间的桥。前端用 JSON 发请求，这里回 JSON。
 /// 所有跨进程/文件系统操作都集中在这里，前端只负责渲染。
 /// </summary>
-public sealed class UiBridge
+public sealed partial class UiBridge
 {
     private static readonly JsonSerializerOptions Json = new()
     {
@@ -27,6 +27,10 @@ public sealed class UiBridge
     private readonly ProfileStore _store;
     private readonly AppPrefs _prefs;
     private readonly DispatcherTimer _statusTimer;
+    private readonly ProjectMirrorWatcher _projectWatcher;
+    private readonly LocalUsageLedger _usageLedger;
+    private long _lastUsageSampleTicks;
+    private int _usageSampling;
     // 同一时刻只跑一次查询：连着点刷新、定时推送撞上手动刷新时，后来的直接复用正在进行的结果。
     private Task<List<object>>? _inflight;
 
@@ -36,12 +40,18 @@ public sealed class UiBridge
         _core = core;
         _prefs = AppPrefs.Load();
         _store = ProfileStore.Load();
+        _projectWatcher = new ProjectMirrorWatcher(() => _store.Profiles.ToList());
+        _usageLedger = new LocalUsageLedger();
 
         _statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(5) };
         _statusTimer.Tick += (_, _) => _ = PushAsync();
         _statusTimer.Start();
 
-        window.Closed += (_, _) => _statusTimer.Stop();
+        window.Closed += (_, _) =>
+        {
+            _statusTimer.Stop();
+            _projectWatcher.Dispose();
+        };
     }
 
     private AppKind CurrentApp => AppCatalog.Parse(_prefs.ActiveApp);
@@ -113,7 +123,7 @@ public sealed class UiBridge
 
     private async Task<object?> DispatchAsync(string method, JsonElement arg) => method switch
     {
-        "getSettings" => GetSettings(),
+        "getSettings" => await GetSettingsAsync(),
         "setSettings" => SetSettings(arg),
         "listAccounts" => await ListAccountsAsync(arg),
         "launch" => await LaunchAsync(ArgString(arg, "id")),
@@ -131,6 +141,31 @@ public sealed class UiBridge
         "getShareState" => GetShareState(),
         "enableShare" => await SetShareAsync(ArgString(arg, "id"), enable: true),
         "disableShare" => await SetShareAsync(ArgString(arg, "id"), enable: false),
+        "listCursorSessions" => await ListCursorSessionsAsync(arg),
+        "syncCursorSessions" => await SyncCursorSessionsAsync(arg),
+        "syncAntigravitySessions" => await SyncAntigravitySessionsAsync(arg),
+        "syncCodexSessions" => await SyncCodexSessionsAsync(arg),
+        "getUsageDetail" => await GetUsageDetailAsync(arg),
+        "getUsageOverview" => await GetUsageOverviewAsync(),
+        "exportUsageCsv" => await ExportUsageCsvAsync(),
+        "togglePin" => TogglePin(ArgString(arg, "id")),
+        "setNote" => SetNote(arg),
+        "moveAccount" => MoveAccount(arg),
+        "syncToolConfig" => await SyncToolConfigAsync(ArgString(arg, "id")),
+        "switchBestCodex" => await SwitchBestCodexAsync(),
+        "closeAll" => await CloseAllAsync(ArgString(arg, "app")),
+        "analyzeStorage" => await AnalyzeStorageAsync(),
+        "cleanStorage" => await CleanStorageAsync(arg),
+        "getCloudConfig" => GetCloudConfig(),
+        "saveCloudConfig" => SaveCloudConfig(arg),
+        "pickCloudFolder" => PickCloudFolder(),
+        "exportVaultFile" => await ExportVaultFileAsync(arg),
+        "pickVaultFile" => PickVaultFile(),
+        "decryptVaultFile" => await DecryptVaultFileAsync(arg),
+        "pushCloudVault" => await PushCloudVaultAsync(arg),
+        "pullCloudVault" => await PullCloudVaultAsync(arg),
+        "restoreVaultEntries" => await RestoreVaultEntriesAsync(arg),
+        "exitApp" => ExitApp(),
         "exportLogin" => await ExportLoginAsync(arg),
         "pickLoginFile" => PickLoginFile(),
         "importLogin" => await ImportLoginAsync(arg),
@@ -149,32 +184,54 @@ public sealed class UiBridge
 
     // ------------------------------------------------------------------ 设置
 
-    private object GetSettings()
+    private Task<object> GetSettingsAsync()
     {
-        var cursorInstall = FindInstall(AppKind.Cursor);
-        var antigravityInstall = FindInstall(AppKind.Antigravity);
-        var codexInstall = FindInstall(AppKind.Codex);
-        return new
+        var hotkeyActive = _window is MainWindow mw && mw.HotkeyActive;
+        var activeApp = AppCatalog.ToKey(CurrentApp);
+        var syncSettings = _prefs.SyncSettingsFromMain;
+        var syncSession = _prefs.SyncSessionFromMain;
+        var syncToolConfigs = _prefs.SyncToolConfigsFromMain;
+        var shareAntigravitySessions = _prefs.ShareAntigravitySessions;
+        var shareCodexSessions = _prefs.ShareCodexSessions;
+        var useClassicWindow = _prefs.UseClassicWindow;
+        var minimizeToTray = _prefs.MinimizeToTray;
+        var globalHotkeyEnabled = _prefs.GlobalHotkeyEnabled;
+        var theme = string.Equals(_prefs.Theme, "light", StringComparison.OrdinalIgnoreCase) ? "light" : "dark";
+
+        return Task.Run<object>(() =>
         {
-            activeApp = AppCatalog.ToKey(CurrentApp),
-            appLabel = "账号",
-            supportsWindowMode = true,
-            supportsSync = true,
-            syncSettings = _prefs.SyncSettingsFromMain,
-            syncSession = _prefs.SyncSessionFromMain,
-            shareAntigravitySessions = _prefs.ShareAntigravitySessions,
-            shareCodexSessions = _prefs.ShareCodexSessions,
-            useClassicWindow = _prefs.UseClassicWindow,
-            installPath = cursorInstall?.Path,
-            installVersion = cursorInstall?.Version ?? "",
-            installLabel = cursorInstall is null ? "" : Path.GetFileName(Path.GetDirectoryName(cursorInstall.Value.Path)),
-            otherVersions = OtherVersions(AppKind.Cursor, cursorInstall?.Path),
-            cursorVersion = cursorInstall?.Version ?? "",
-            antigravityPath = antigravityInstall?.Path,
-            antigravityVersion = antigravityInstall?.Version ?? "",
-            codexPath = codexInstall?.Path,
-            codexVersion = codexInstall?.Version ?? "",
-        };
+            var cursorInstall = FindInstall(AppKind.Cursor);
+            var antigravityInstall = FindInstall(AppKind.Antigravity);
+            var codexInstall = FindInstall(AppKind.Codex);
+            return new
+            {
+                activeApp,
+                appLabel = "账号",
+                supportsWindowMode = true,
+                supportsSync = true,
+                syncSettings,
+                syncSession,
+                syncToolConfigs,
+                shareAntigravitySessions,
+                shareCodexSessions,
+                projectWatcherActive = _projectWatcher.WatchedDirectoryCount > 0,
+                useClassicWindow,
+                minimizeToTray,
+                globalHotkeyEnabled,
+                hotkeyActive,
+                startWithWindows = AutoStartService.IsEnabled(),
+                theme,
+                installPath = cursorInstall?.Path,
+                installVersion = cursorInstall?.Version ?? "",
+                installLabel = cursorInstall is null ? "" : Path.GetFileName(Path.GetDirectoryName(cursorInstall.Value.Path)),
+                otherVersions = OtherVersions(AppKind.Cursor, cursorInstall?.Path),
+                cursorVersion = cursorInstall?.Version ?? "",
+                antigravityPath = antigravityInstall?.Path,
+                antigravityVersion = antigravityInstall?.Version ?? "",
+                codexPath = codexInstall?.Path,
+                codexVersion = codexInstall?.Version ?? "",
+            };
+        });
     }
 
     // 安装版本信息几乎不变，但收集一次要扫注册表和开始菜单（上百毫秒）。
@@ -223,6 +280,18 @@ public sealed class UiBridge
                 _prefs.SyncSettingsFromMain = a.GetBoolean();
             if (arg.TryGetProperty("syncSession", out var b) && b.ValueKind is JsonValueKind.True or JsonValueKind.False)
                 _prefs.SyncSessionFromMain = b.GetBoolean();
+            if (arg.TryGetProperty("syncToolConfigs", out var tc) && tc.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                _prefs.SyncToolConfigsFromMain = tc.GetBoolean();
+            if (arg.TryGetProperty("minimizeToTray", out var tray) && tray.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                _prefs.MinimizeToTray = tray.GetBoolean();
+            if (arg.TryGetProperty("globalHotkeyEnabled", out var hk) && hk.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                _prefs.GlobalHotkeyEnabled = hk.GetBoolean();
+            if (arg.TryGetProperty("startWithWindows", out var auto) && auto.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                AutoStartService.SetEnabled(auto.GetBoolean());
+            if (_window is MainWindow desktopWin)
+            {
+                desktopWin.ApplyDesktopPrefs(_prefs.MinimizeToTray, _prefs.GlobalHotkeyEnabled);
+            }
             if (arg.TryGetProperty("shareAntigravitySessions", out var share) && share.ValueKind is JsonValueKind.True or JsonValueKind.False)
                 _prefs.ShareAntigravitySessions = share.GetBoolean();
             if (arg.TryGetProperty("shareCodexSessions", out var codexShare) && codexShare.ValueKind is JsonValueKind.True or JsonValueKind.False)
@@ -231,6 +300,14 @@ public sealed class UiBridge
                 _prefs.UseClassicWindow = c.GetBoolean();
             if (arg.TryGetProperty("activeApp", out var app) && app.ValueKind == JsonValueKind.String)
                 _prefs.ActiveApp = AppCatalog.ToKey(AppCatalog.Parse(app.GetString()));
+            if (arg.TryGetProperty("theme", out var theme) && theme.ValueKind == JsonValueKind.String)
+            {
+                _prefs.Theme = string.Equals(theme.GetString(), "light", StringComparison.OrdinalIgnoreCase) ? "light" : "dark";
+                if (_window is MainWindow mainWin)
+                {
+                    mainWin.ApplyTheme(_prefs.Theme);
+                }
+            }
             _prefs.Save();
         }
         return new { ok = true };
@@ -281,6 +358,9 @@ public sealed class UiBridge
         // 进程表和窗口表各查一次，账号数量不影响耗时。
         var snapshot = new RuntimeSnapshot();
         var notices = CollectNotices(profiles);
+        ScheduleLocalUsageSample(profiles, snapshot, force: deep);
+
+        var bestCodexId = FindBestIdleCodexId(profiles, snapshot);
 
         return profiles
             .Select((profile, index) => (profile, index))
@@ -290,9 +370,11 @@ public sealed class UiBridge
                 AppKind.Codex => 2,
                 _ => 0,
             })
+            .ThenBy(x => x.profile.Pinned ? 0 : 1)
             .ThenBy(x => x.profile.IsMain ? 0 : 1)
+            .ThenBy(x => x.profile.SortOrder)
             .ThenBy(x => x.index)
-            .Select(x => ToDto(x.profile, snapshot, notices, deep))
+            .Select(x => ToDto(x.profile, snapshot, notices, deep, bestCodexId))
             .ToList();
     }
 
@@ -348,7 +430,7 @@ public sealed class UiBridge
     }
 
     private object ToDto(AccountProfile p, RuntimeSnapshot snapshot,
-        IReadOnlyDictionary<string, NotificationFeed.Item> notices, bool deep)
+        IReadOnlyDictionary<string, NotificationFeed.Item> notices, bool deep, string? bestCodexId = null)
     {
         var pids = snapshot.PidsOf(p);
         var isRunning = pids.Count > 0;
@@ -384,6 +466,10 @@ public sealed class UiBridge
             app = AppCatalog.ToKey(p.App),
             dataDir = p.DataDir,
             isMain = p.IsMain,
+            pinned = p.Pinned,
+            note = p.Note ?? "",
+            sortOrder = p.SortOrder,
+            isBestCodex = bestCodexId is not null && string.Equals(bestCodexId, p.Id, StringComparison.Ordinal),
             isRunning,
             isHidden,
             hasLogin = p.HasLogin,
@@ -395,6 +481,7 @@ public sealed class UiBridge
             shareBadge = share is null ? "" : ShareLinks.BadgeText(share),
             shareDetail = share?.Detail ?? "",
             canShare = share?.Status is "off" or "partial",
+            usage = BuildUsageCardDto(p),
             notice = notices.TryGetValue(p.Id, out var n)
                 ? new { title = n.Title, body = n.Body, at = n.Arrival.ToString("MM-dd HH:mm") }
                 : null,
@@ -437,12 +524,11 @@ public sealed class UiBridge
     private async Task<object?> LaunchAsync(string id)
     {
         var profile = FindProfile(id);
-
-        var exe = RequireExe(profile.App);
+        var exe = await Task.Run(() => RequireExe(profile.App));
 
         if (profile.App == AppKind.Codex)
         {
-            return await LaunchCodexAsync(profile, exe);
+            return await LaunchCodexAsync(profile, exe, settleMs: 250);
         }
 
         var runningMessage = await TryShowRunningAsync(profile);
@@ -451,7 +537,7 @@ public sealed class UiBridge
             return new { message = runningMessage };
         }
 
-        return await StartInstanceAsync(profile, exe);
+        return await StartInstanceAsync(profile, exe, settleMs: 250);
     }
 
     /// <summary>
@@ -478,30 +564,38 @@ public sealed class UiBridge
         }).ConfigureAwait(true);
 
     /// <summary>真正启动一个新实例。调用方已经确认它没在运行。</summary>
-    private async Task<object?> StartInstanceAsync(AccountProfile profile, string exe)
+    private async Task<object?> StartInstanceAsync(AccountProfile profile, string exe, int settleMs = 1500)
     {
         if (profile.App == AppKind.Codex)
         {
-            return await LaunchCodexAsync(profile, exe);
+            return await LaunchCodexAsync(profile, exe, settleMs);
         }
 
-        PrepareDataDir(profile, idle: true);
-
-        try
+        var mode = WindowModeFor(profile);
+        await Task.Run(() =>
         {
-            InstanceService.Launch(
-                exe,
-                profile.DataDir,
-                DefaultDir(profile),
-                WindowModeFor(profile),
-                environment: AppCatalog.IsolatedEnvironment(profile));
-        }
-        catch (Exception ex)
+            PrepareDataDir(profile, idle: true);
+
+            try
+            {
+                InstanceService.Launch(
+                    exe,
+                    profile.DataDir,
+                    DefaultDir(profile),
+                    mode,
+                    environment: AppCatalog.IsolatedEnvironment(profile));
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException("启动失败：" + ex.Message);
+            }
+        });
+
+        if (settleMs > 0)
         {
-            throw new InvalidOperationException("启动失败：" + ex.Message);
+            await Task.Delay(settleMs);
         }
 
-        await Task.Delay(2200);
         return new { message = $"正在启动「{profile.Name}」…" };
     }
 
@@ -510,7 +604,7 @@ public sealed class UiBridge
     /// 窗口数据用 --user-data-dir 指到同一个目录（商店版 26.1111+ 认这个参数）。
     /// 归属判断也按命令行里的这个目录走，和 Cursor / Antigravity 一致。
     /// </summary>
-    private async Task<object?> LaunchCodexAsync(AccountProfile profile, string exe)
+    private async Task<object?> LaunchCodexAsync(AccountProfile profile, string exe, int settleMs = 1000)
     {
         var runningMessage = await TryShowRunningAsync(profile);
         if (runningMessage is not null)
@@ -518,23 +612,30 @@ public sealed class UiBridge
             return new { message = runningMessage };
         }
 
-        PrepareDataDir(profile, idle: true);
-
-        try
+        await Task.Run(() =>
         {
-            InstanceService.Launch(
-                exe,
-                profile.DataDir,
-                DefaultDir(profile),
-                mode: null,
-                environment: profile.IsMain ? null : CodexShare.LaunchEnvironment(profile));
-        }
-        catch (Exception ex)
+            PrepareDataDir(profile, idle: true);
+
+            try
+            {
+                InstanceService.Launch(
+                    exe,
+                    profile.DataDir,
+                    DefaultDir(profile),
+                    mode: null,
+                    environment: profile.IsMain ? null : CodexShare.LaunchEnvironment(profile));
+            }
+            catch (Exception ex)
+            {
+                throw new InvalidOperationException("启动失败：" + ex.Message);
+            }
+        });
+
+        if (settleMs > 0)
         {
-            throw new InvalidOperationException("启动失败：" + ex.Message);
+            await Task.Delay(settleMs);
         }
 
-        await Task.Delay(1200);
         return new { message = $"正在启动「{profile.Name}」…" };
     }
 
@@ -575,6 +676,18 @@ public sealed class UiBridge
 
         if (profile.App != AppKind.Cursor)
         {
+            if (idle && _prefs.SyncToolConfigsFromMain)
+            {
+                try
+                {
+                    ToolConfigSync.SyncFromMain(profile);
+                }
+                catch
+                {
+                    // 配置同步失败不阻断账号启动。
+                }
+            }
+
             return;
         }
 
@@ -614,11 +727,13 @@ public sealed class UiBridge
                         SessionShare.SyncProjects(profile);
                     }
 
+                    _projectWatcher.Refresh();
                     break;
 
                 case AppKind.Antigravity:
                     // 开关关着但这个账号单独开过共享：项目清单照样要跟上。
                     SessionShare.SyncProjects(profile);
+                    _projectWatcher.Refresh();
                     break;
 
                 case AppKind.Codex when _prefs.ShareCodexSessions:
@@ -690,7 +805,7 @@ public sealed class UiBridge
     private async Task<object?> RestartAsync(string id)
     {
         var profile = FindProfile(id);
-        var exe = RequireExe(profile.App);
+        var exe = await Task.Run(() => RequireExe(profile.App));
 
         if (await CloseInstanceAsync(profile))
         {
@@ -721,6 +836,11 @@ public sealed class UiBridge
     private async Task<object?> CloseAsync(string id)
     {
         var profile = FindProfile(id);
+
+        if (profile.App is AppKind.Codex or AppKind.Antigravity)
+        {
+            await Task.Run(() => MaybeSampleLocalUsage(_store.Profiles.ToList(), new RuntimeSnapshot(), force: true));
+        }
 
         if (!await CloseInstanceAsync(profile))
         {
@@ -796,8 +916,7 @@ public sealed class UiBridge
     private async Task<object?> OpenProjectAsync(string id)
     {
         var profile = FindProfile(id);
-
-        var exe = RequireExe(profile.App);
+        var exe = await Task.Run(() => RequireExe(profile.App));
 
         var dialog = new Microsoft.Win32.OpenFolderDialog
         {
@@ -809,17 +928,22 @@ public sealed class UiBridge
             return new { message = "" };
         }
 
-        var idle = !await Task.Run(() => new RuntimeSnapshot().IsRunning(profile));
-        PrepareDataDir(profile, idle);
-        InstanceService.Launch(
-            exe,
-            profile.DataDir,
-            DefaultDir(profile),
-            WindowModeFor(profile),
-            dialog.FolderName,
-            profile.App == AppKind.Codex && !profile.IsMain
-                ? CodexShare.LaunchEnvironment(profile)
-                : AppCatalog.IsolatedEnvironment(profile));
+        var folder = dialog.FolderName;
+        var mode = WindowModeFor(profile);
+        await Task.Run(() =>
+        {
+            var idle = !new RuntimeSnapshot().IsRunning(profile);
+            PrepareDataDir(profile, idle);
+            InstanceService.Launch(
+                exe,
+                profile.DataDir,
+                DefaultDir(profile),
+                mode,
+                folder,
+                profile.App == AppKind.Codex && !profile.IsMain
+                    ? CodexShare.LaunchEnvironment(profile)
+                    : AppCatalog.IsolatedEnvironment(profile));
+        });
         return new { message = "已发出打开请求" };
     }
 
@@ -832,11 +956,15 @@ public sealed class UiBridge
     private async Task<object?> SwitchToAsync(string id)
     {
         var profile = FindProfile(id);
-        var exe = RequireExe(profile.App);
+        var exe = await Task.Run(() => RequireExe(profile.App));
 
         var others = await Task.Run(() =>
         {
             var snapshot = new RuntimeSnapshot();
+            if (profile.App is AppKind.Codex or AppKind.Antigravity)
+            {
+                MaybeSampleLocalUsage(_store.Profiles.ToList(), snapshot, force: true);
+            }
             return _store.Profiles
                 .Where(p => p.App == profile.App && p.Id != profile.Id && snapshot.IsRunning(p))
                 .ToList();
@@ -886,6 +1014,10 @@ public sealed class UiBridge
         var requested = ArgString(arg, "app");
         var app = string.IsNullOrWhiteSpace(requested) ? CurrentApp : AppCatalog.Parse(requested);
         var profile = _store.Add(name.Trim(), app);
+        if (app == AppKind.Antigravity)
+        {
+            _projectWatcher.Refresh();
+        }
         return new { id = profile.Id, name = profile.Name };
     }
 
@@ -949,6 +1081,11 @@ public sealed class UiBridge
         }
 
         _store.Remove(profile);
+        _usageLedger.RemoveProfile(profile.Id);
+        if (profile.App == AppKind.Antigravity)
+        {
+            _projectWatcher.Refresh();
+        }
         return new { ok = true };
     }
 
@@ -1040,6 +1177,11 @@ public sealed class UiBridge
             _ => SessionShare.Disable(profile),
         });
 
+        if (profile.App == AppKind.Antigravity)
+        {
+            _projectWatcher.Refresh();
+        }
+
         return new
         {
             message = result.Message,
@@ -1052,6 +1194,362 @@ public sealed class UiBridge
                 projectsStatus = result.State.ProjectsStatus,
                 projectsMirrored = result.State.ProjectsMirrored,
             },
+        };
+    }
+
+    // ---------------------------------------------------------------- 点击同步会话
+
+    /// <summary>只读列出 Cursor 来源账号的最近会话，并对照目标账号标出同步状态。</summary>
+    private async Task<object?> ListCursorSessionsAsync(JsonElement arg)
+    {
+        var source = FindProfile(ArgString(arg, "sourceId"));
+        var targetId = ArgString(arg, "targetId");
+        var target = string.IsNullOrWhiteSpace(targetId) ? null : FindProfile(targetId);
+
+        if (source.App != AppKind.Cursor || (target is not null && target.App != AppKind.Cursor))
+        {
+            throw new InvalidOperationException("只有 Cursor 账号支持按会话选择同步。");
+        }
+
+        var limit = arg.ValueKind == JsonValueKind.Object
+                    && arg.TryGetProperty("limit", out var limEl)
+                    && limEl.ValueKind == JsonValueKind.Number
+                    && limEl.TryGetInt32(out var parsedLimit)
+            ? parsedLimit
+            : 60;
+
+        return await Task.Run(() =>
+        {
+            var items = CursorConversationSync.ListConversations(source.DataDir, target?.DataDir, limit);
+            var targetRunning = target is not null && new RuntimeSnapshot().IsRunning(target);
+            var targetInitialized = target is not null && File.Exists(StateDbReader.GetStateDbPath(target.DataDir));
+            return new
+            {
+                targetRunning,
+                targetInitialized,
+                items = items.Select(i => new
+                {
+                    composerId = i.ComposerId,
+                    name = i.Name,
+                    subtitle = i.Subtitle,
+                    workspaceId = i.WorkspaceId,
+                    workspaceName = i.WorkspaceName,
+                    mode = i.Mode,
+                    createdAt = i.CreatedAt,
+                    lastUpdatedAt = i.LastUpdatedAt,
+                    isArchived = i.IsArchived,
+                    syncStatus = i.SyncStatus,
+                }).ToList(),
+            };
+        });
+    }
+
+    /// <summary>Cursor 离线冷同步：搬运选定会话及关联 Blob，并可选合并去重白名单 UI 状态。</summary>
+    private async Task<object?> SyncCursorSessionsAsync(JsonElement arg)
+    {
+        var source = FindProfile(ArgString(arg, "sourceId"));
+        var target = FindProfile(ArgString(arg, "targetId"));
+
+        if (source.App != AppKind.Cursor || target.App != AppKind.Cursor)
+        {
+            throw new InvalidOperationException("只能在 Cursor 账号之间同步。");
+        }
+
+        if (string.Equals(source.Id, target.Id, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("来源账号和目标账号不能是同一个。");
+        }
+
+        var includeUiState = arg.ValueKind == JsonValueKind.Object
+                             && arg.TryGetProperty("includeUiState", out var uiEl)
+                             && uiEl.ValueKind == JsonValueKind.True;
+
+        var composerIds = new List<string>();
+        if (arg.ValueKind == JsonValueKind.Object
+            && arg.TryGetProperty("composerIds", out var arr)
+            && arr.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in arr.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String)
+                {
+                    var s = item.GetString();
+                    if (!string.IsNullOrWhiteSpace(s))
+                    {
+                        composerIds.Add(s);
+                    }
+                }
+            }
+        }
+
+        if (composerIds.Count == 0 && !includeUiState)
+        {
+            throw new InvalidOperationException("请至少选择一条会话，或勾选同步界面状态。");
+        }
+
+        if (await Task.Run(() => new RuntimeSnapshot().IsRunning(target)))
+        {
+            throw new InvalidOperationException($"「{target.Name}」正在运行，请先关闭它再同步会话。");
+        }
+
+        var res = await Task.Run(() =>
+            CursorConversationSync.SyncConversations(source.DataDir, target.DataDir, composerIds, includeUiState));
+
+        return new
+        {
+            message = CursorConversationSync.FormatSummary(res),
+            conversations = res.Conversations,
+            subagents = res.Subagents,
+            kvRows = res.KvRows,
+            blobs = res.Blobs,
+            uiKeysUpdated = res.UiKeysUpdated,
+        };
+    }
+
+    /// <summary>
+    /// Antigravity 点击同步：
+    /// - 省略 sourceId：立即对账共享项目清单，并补并历史 *.bak-* 备份会话；
+    /// - 指定 sourceId：把来源账号中目标没有的 UUID 会话增量复制过来并同步项目清单。
+    /// </summary>
+    private async Task<object?> SyncAntigravitySessionsAsync(JsonElement arg)
+    {
+        var sourceId = ArgString(arg, "sourceId");
+        var targetId = ArgString(arg, "targetId");
+        var target = FindProfile(targetId);
+
+        if (target.App != AppKind.Antigravity)
+        {
+            throw new InvalidOperationException("只有 Antigravity 账号支持这个操作。");
+        }
+
+        AntigravitySessionSync.SyncResult res;
+        if (string.IsNullOrWhiteSpace(sourceId))
+        {
+            var snapshotProfiles = _store.Profiles.ToList();
+            res = await Task.Run(() => AntigravitySessionSync.SyncSharedNow(target, snapshotProfiles));
+        }
+        else
+        {
+            var source = FindProfile(sourceId);
+            res = await Task.Run(() => AntigravitySessionSync.SyncBetween(source, target));
+        }
+
+        _projectWatcher.Refresh();
+
+        return new
+        {
+            message = AntigravitySessionSync.FormatSummary(res),
+            changed = res.Changed,
+            conversations = res.Conversations,
+            projectsAdded = res.ProjectsAdded,
+            projectsUploaded = res.ProjectsUploaded,
+            projectsRemoved = res.ProjectsRemoved,
+        };
+    }
+
+    /// <summary>Codex 点击同步：把来源账号的新会话增量并入目标账号，并补充工作区信任。</summary>
+    private async Task<object?> SyncCodexSessionsAsync(JsonElement arg)
+    {
+        var source = FindProfile(ArgString(arg, "sourceId"));
+        var target = FindProfile(ArgString(arg, "targetId"));
+
+        if (source.App != AppKind.Codex || target.App != AppKind.Codex)
+        {
+            throw new InvalidOperationException("只能在 Codex 账号之间同步。");
+        }
+
+        if (string.Equals(source.Id, target.Id, StringComparison.Ordinal))
+        {
+            throw new InvalidOperationException("来源账号和目标账号不能是同一个。");
+        }
+
+        if (await Task.Run(() => new RuntimeSnapshot().IsRunning(target)))
+        {
+            throw new InvalidOperationException($"「{target.Name}」正在运行，请先关闭它再同步会话。");
+        }
+
+        var res = await Task.Run(() => CodexShare.SyncBetween(source, target));
+        return new
+        {
+            message = CodexShare.FormatSyncSummary(res),
+            threads = res.Threads,
+            files = res.Files,
+            trusted = res.Trusted,
+            alreadyShared = res.AlreadyShared,
+        };
+    }
+
+    // ---------------------------------------------------------------- 纯离线用量与本地额度
+
+    /// <summary>
+    /// 后台异步触发离线采样（不阻塞账号列表渲染，首次冷扫几秒也能秒开界面），扫完后自动推送卡片更新。
+    /// </summary>
+    private void ScheduleLocalUsageSample(IReadOnlyList<AccountProfile> profiles, RuntimeSnapshot snapshot, bool force)
+    {
+        var nowTicks = DateTime.UtcNow.Ticks;
+        var last = Interlocked.Read(ref _lastUsageSampleTicks);
+        if (!force && nowTicks - last < TimeSpan.FromSeconds(25).Ticks)
+        {
+            return;
+        }
+
+        if (Interlocked.CompareExchange(ref _usageSampling, 1, 0) != 0)
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref _lastUsageSampleTicks, nowTicks);
+        var runningIds = CollectRunningUsageIds(profiles, snapshot);
+
+        _ = Task.Run(() =>
+        {
+            try
+            {
+                _usageLedger.SampleAll(profiles, runningIds);
+            }
+            finally
+            {
+                Interlocked.Exchange(ref _usageSampling, 0);
+            }
+        }).ContinueWith(t =>
+        {
+            _ = t;
+            try
+            {
+                _window.Dispatcher.BeginInvoke(() => { _ = PushAsync(); });
+            }
+            catch
+            {
+            }
+        }, TaskScheduler.Default);
+    }
+
+    private void MaybeSampleLocalUsage(IReadOnlyList<AccountProfile> profiles, RuntimeSnapshot snapshot, bool force)
+    {
+        var nowTicks = DateTime.UtcNow.Ticks;
+        var last = Interlocked.Read(ref _lastUsageSampleTicks);
+        if (!force && nowTicks - last < TimeSpan.FromSeconds(25).Ticks)
+        {
+            return;
+        }
+
+        Interlocked.Exchange(ref _lastUsageSampleTicks, nowTicks);
+        _usageLedger.SampleAll(profiles, CollectRunningUsageIds(profiles, snapshot));
+    }
+
+    private static HashSet<string> CollectRunningUsageIds(IReadOnlyList<AccountProfile> profiles, RuntimeSnapshot snapshot)
+    {
+        var runningIds = new HashSet<string>(StringComparer.Ordinal);
+        foreach (var p in profiles)
+        {
+            if (p.App is AppKind.Codex or AppKind.Antigravity && snapshot.PidsOf(p).Count > 0)
+            {
+                runningIds.Add(p.Id);
+            }
+        }
+
+        return runningIds;
+    }
+
+    private object? BuildUsageCardDto(AccountProfile profile)
+    {
+        var summary = _usageLedger.GetSummary(profile);
+        if (summary is null)
+        {
+            return null;
+        }
+
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        var hasQuota = summary.Quota is { Windows.Count: > 0 };
+        var hasTokens = summary.TodayTokens > 0 || summary.WeekTokens > 0 || summary.AllTimeTokens > 0;
+
+        return new
+        {
+            hasData = hasQuota || hasTokens,
+            todayTokens = summary.TodayTokens,
+            weekTokens = summary.WeekTokens,
+            allTimeTokens = summary.AllTimeTokens,
+            isShared = summary.IsShared,
+            quota = summary.Quota is null ? null : FormatQuotaDto(summary.Quota, nowUnix),
+        };
+    }
+
+    private static object FormatQuotaDto(LocalQuotaSnapshot q, long nowUnix) => new
+    {
+        observedAtUnix = q.ObservedAtUnix,
+        planType = q.PlanType,
+        creditsBalance = q.CreditsBalance,
+        unlimited = q.Unlimited,
+        windows = q.Windows.Select(w => new
+        {
+            label = w.Label,
+            windowMinutes = w.WindowMinutes,
+            remainingPercent = w.RemainingPercent,
+            usedPercent = w.UsedPercent,
+            resetsAtUnix = w.ResetsAtUnix,
+            expired = w.ResetsAtUnix > 0 && nowUnix >= w.ResetsAtUnix,
+        }).ToList(),
+    };
+
+    private async Task<object?> GetUsageDetailAsync(JsonElement arg)
+    {
+        var profile = FindProfile(ArgString(arg, "id"));
+        if (profile.App == AppKind.Cursor)
+        {
+            throw new InvalidOperationException("Cursor 未启用离线用量统计。");
+        }
+
+        var profiles = _store.Profiles.ToList();
+        var summary = await Task.Run(() =>
+        {
+            MaybeSampleLocalUsage(profiles, new RuntimeSnapshot(), force: true);
+            return _usageLedger.GetSummary(profile);
+        });
+
+        if (summary is null)
+        {
+            throw new InvalidOperationException("读取离线用量数据失败。");
+        }
+
+        var nowUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        return new
+        {
+            id = profile.Id,
+            name = profile.Name,
+            app = AppCatalog.ToKey(profile.App),
+            appLabel = AppCatalog.Label(profile.App),
+            isShared = summary.IsShared,
+            quotaNote = summary.QuotaNote,
+            sourceNote = summary.SourceNote,
+            todayTokens = summary.TodayTokens,
+            weekTokens = summary.WeekTokens,
+            allTimeTokens = summary.AllTimeTokens,
+            todayBreakdown = new
+            {
+                total = summary.TodayBreakdown.Total,
+                input = summary.TodayBreakdown.Input,
+                cachedInput = summary.TodayBreakdown.CachedInput,
+                output = summary.TodayBreakdown.Output,
+                reasoning = summary.TodayBreakdown.Reasoning,
+            },
+            allTimeBreakdown = new
+            {
+                total = summary.AllTimeBreakdown.Total,
+                input = summary.AllTimeBreakdown.Input,
+                cachedInput = summary.AllTimeBreakdown.CachedInput,
+                output = summary.AllTimeBreakdown.Output,
+                reasoning = summary.AllTimeBreakdown.Reasoning,
+            },
+            quota = summary.Quota is null ? null : FormatQuotaDto(summary.Quota, nowUnix),
+            dailyHistory = summary.DailyHistory.Select(d => new
+            {
+                date = d.Date,
+                total = d.Total,
+                input = d.Input,
+                cachedInput = d.CachedInput,
+                output = d.Output,
+                reasoning = d.Reasoning,
+            }).ToList(),
         };
     }
 
@@ -1251,7 +1749,7 @@ public sealed class UiBridge
     private readonly record struct LocatedInstall(string Path, string Version);
 
     // 安装位置在一台机器上几乎不变，扫注册表和开始菜单要几百毫秒，缓存一会儿。
-    private static readonly TimeSpan InstallCacheTtl = TimeSpan.FromMinutes(2);
+    private static readonly TimeSpan InstallCacheTtl = TimeSpan.FromMinutes(10);
     private static readonly Dictionary<AppKind, (LocatedInstall? Install, DateTime Expires)> InstallCache = new();
     private static readonly object InstallCacheGate = new();
 

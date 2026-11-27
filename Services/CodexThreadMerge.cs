@@ -29,16 +29,43 @@ public static class CodexThreadMerge
         "thread_turns", "thread_items", "thread_history_projection_state", "thread_realtime_items",
     };
 
-    public static Result Merge(string subHome, string mainHome, string sqliteHome, ICollection<string> notes)
+    public static Result Merge(string subHome, string mainHome, string sqliteHome, ICollection<string> notes) =>
+        Merge(subHome, subHome, mainHome, sqliteHome, notes, allowLinkedSource: false);
+
+    /// <summary>
+    /// 泛化的增量合并：把 srcHome / srcSqliteHome 里目标还没有的线程合并进 dstHome / dstSqliteHome。
+    /// 只增不改（INSERT OR IGNORE），rollout_path 重写到 dstHome 下，项目按根目录集合对齐。
+    /// </summary>
+    public static Result Merge(
+        string srcHome,
+        string srcSqliteHome,
+        string dstHome,
+        string dstSqliteHome,
+        ICollection<string> notes,
+        bool allowLinkedSource = false)
     {
         var files = 0;
+        var extraSrcHomes = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
         foreach (var dir in RolloutDirs)
         {
-            files += CopyRollouts(Path.Combine(subHome, dir), Path.Combine(mainHome, dir), notes);
+            var srcDir = Path.Combine(srcHome, dir);
+            var dstDir = Path.Combine(dstHome, dir);
+            if (allowLinkedSource && ReparsePoint.IsLink(srcDir))
+            {
+                var linkedTarget = ReparsePoint.GetTarget(srcDir);
+                var linkedParent = linkedTarget is null ? null : Path.GetDirectoryName(linkedTarget.TrimEnd('\\', '/'));
+                if (!string.IsNullOrWhiteSpace(linkedParent))
+                {
+                    extraSrcHomes.Add(linkedParent);
+                }
+            }
+
+            files += CopyRollouts(srcDir, dstDir, notes, allowLinkedSource);
         }
 
-        var srcState = Path.Combine(subHome, "state_5.sqlite");
-        var dstState = Path.Combine(sqliteHome, "state_5.sqlite");
+        var srcState = Path.Combine(srcSqliteHome, "state_5.sqlite");
+        var dstState = Path.Combine(dstSqliteHome, "state_5.sqlite");
         if (!File.Exists(srcState) || ShareLinks.PathsEqual(srcState, dstState))
         {
             return new Result(files, 0);
@@ -46,7 +73,7 @@ public static class CodexThreadMerge
 
         if (!File.Exists(dstState))
         {
-            notes.Add("主账号还没有会话库（先启动一次主账号），这个账号原有的会话暂未合并");
+            notes.Add("目标账号还没有会话库（先启动一次目标账号），暂未合并会话");
             return new Result(files, 0);
         }
 
@@ -59,27 +86,41 @@ public static class CodexThreadMerge
             }
 
             // 先搬历史、再搬线程：线程行一出现就会被列出来，那时正文必须已经在了。
-            CopyThreadRows(Path.Combine(subHome, "thread_history_1.sqlite"),
-                Path.Combine(sqliteHome, "thread_history_1.sqlite"), ids, HistoryTables);
-            CopyThreadRows(Path.Combine(subHome, "goals_1.sqlite"),
-                Path.Combine(sqliteHome, "goals_1.sqlite"), ids, new[] { "thread_goals" });
-            MergeState(srcState, dstState, ids, subHome, mainHome);
+            CopyThreadRows(Path.Combine(srcSqliteHome, "thread_history_1.sqlite"),
+                Path.Combine(dstSqliteHome, "thread_history_1.sqlite"), ids, HistoryTables);
+            CopyThreadRows(Path.Combine(srcSqliteHome, "goals_1.sqlite"),
+                Path.Combine(dstSqliteHome, "goals_1.sqlite"), ids, new[] { "thread_goals" });
+            MergeState(srcState, dstState, ids, srcHome, extraSrcHomes, dstHome);
 
             return new Result(files, ids.Count);
         }
         catch (Exception ex)
         {
-            notes.Add("合并原有会话失败：" + ex.Message);
+            notes.Add("合并会话失败：" + ex.Message);
             return new Result(files, 0);
         }
     }
 
     // ------------------------------------------------------------------ rollout 文件
 
-    /// <summary>原样复制，同名跳过（文件名带线程 id，不会撞）。源已经是链接时什么也不做。</summary>
-    private static int CopyRollouts(string sourceDir, string targetDir, ICollection<string> notes)
+    /// <summary>原样复制，同名跳过（文件名带线程 id，不会撞）。源与目标指向同一物理目录时跳过。</summary>
+    private static int CopyRollouts(string sourceDir, string targetDir, ICollection<string> notes, bool allowLinkedSource)
     {
-        if (!ReparsePoint.IsRealDirectory(sourceDir))
+        if (allowLinkedSource)
+        {
+            if (!Directory.Exists(sourceDir))
+            {
+                return 0;
+            }
+
+            var resolvedSrc = ReparsePoint.IsLink(sourceDir) ? ReparsePoint.GetTarget(sourceDir) ?? sourceDir : sourceDir;
+            var resolvedDst = ReparsePoint.IsLink(targetDir) ? ReparsePoint.GetTarget(targetDir) ?? targetDir : targetDir;
+            if (ShareLinks.PathsEqual(resolvedSrc, resolvedDst))
+            {
+                return 0;
+            }
+        }
+        else if (!ReparsePoint.IsRealDirectory(sourceDir))
         {
             return 0;
         }
@@ -153,7 +194,13 @@ public static class CodexThreadMerge
         });
     }
 
-    private static void MergeState(string srcState, string dstState, IReadOnlyList<string> ids, string subHome, string mainHome)
+    private static void MergeState(
+        string srcState,
+        string dstState,
+        IReadOnlyList<string> ids,
+        string srcHome,
+        IReadOnlyCollection<string> extraSrcHomes,
+        string dstHome)
     {
         using var db = Open(dstState);
         Attach(db, srcState);
@@ -177,8 +224,8 @@ public static class CodexThreadMerge
                     ("$to", to), ("$from", from));
             }
 
-            // rollout 文件已经复制到主账号的目录树里，路径跟着改过去；
-            // 不改的话撤销共享（摘掉 junction）之后这些线程在主账号里就打不开了。
+            // rollout 文件已经复制到目标账号的目录树里，路径跟着改过去；
+            // 不改的话目标账号的 thread/list 会把不在自己 CODEX_HOME\sessions 下的线程过滤掉。
             var rewrites = new List<(string Id, string Path)>();
             using (var cmd = db.CreateCommand())
             {
@@ -188,7 +235,20 @@ public static class CodexThreadMerge
                 {
                     var id = reader.GetString(0);
                     var path = reader.GetString(1);
-                    var rewritten = RewriteRolloutPath(path, subHome, mainHome);
+                    var rewritten = RewriteRolloutPath(path, srcHome, dstHome);
+                    if (string.Equals(rewritten, path, StringComparison.Ordinal))
+                    {
+                        foreach (var alt in extraSrcHomes)
+                        {
+                            var candidate = RewriteRolloutPath(path, alt, dstHome);
+                            if (!string.Equals(candidate, path, StringComparison.Ordinal))
+                            {
+                                rewritten = candidate;
+                                break;
+                            }
+                        }
+                    }
+
                     if (!string.Equals(rewritten, path, StringComparison.Ordinal))
                     {
                         rewrites.Add((id, rewritten));

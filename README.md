@@ -21,12 +21,15 @@ Cursor 默认只记一个登录态。想同时用「公司号」和「个人号�
 | 通知归属 | 系统通知不区分实例，切换器自己判断每条通知属于哪个账号，卡片上直接跳到正确窗口 |
 | Agent 面板启动 | 默认 `--glass`，启动即进入对话界面；可切换成编辑器窗口 |
 | 设置同步 | 把主账号的 `settings.json` / 快捷键 / 片段复制到其他账号，哈希保护防止覆盖你自己的改动 |
-| 会话同步 | 白名单同步最近项目、终端历史等 UI 状态，**绝不触碰 `cursorAuth/*` 凭证** |
+| 会话同步 | Cursor 支持启动前白名单填充，以及离线点击按会话挑选同步（含关联上下文块与界面状态合并去重），**绝不触碰 `cursorAuth/*` 凭证** |
 | 版本选择 | 多份 Cursor 安装时自动选版本最高的那份启动 |
 | 打开项目 | 指定用某个账号的实例打开某个文件夹 |
-| 共享会话 | Antigravity / Codex 副账号与主账号共用同一批会话，分组标题上一个开关全开 |
-| 一键换号 | 卡片菜单「切换到这个账号」：关掉同应用其它账号再启动这个，配合共享会话接着聊 |
-| 导出 / 还原登录 | 把某个账号的登录态导出成一个文件，在另一台机器上还原后免登录（可选密码加密） |
+| 共享与点击同步 | Antigravity / Codex 支持实时共享会话（Antigravity 项目清单后台实时监听同步），也支持任意账号间点击增量同步会话 |
+| 离线用量与限额 | 纯离线解析本地会话数据（零网络请求）：Codex 显示本地限额剩余 % 与 Token 消耗，Antigravity 显示本地 Token 消耗，支持「用量总览」排行与导出 CSV |
+| 一键换号与智选 | 卡片菜单「切换到这个账号」及 Codex「切最充裕号」（按离线余量自动挑选），分组与运行中视图支持「全部关闭」 |
+| 配置与技能同步 | Cursor 同步 `settings.json` 等，Codex / Antigravity 同步 `AGENTS.md` / `skills/` / `rules/` / MCP 配置（哈希保护，绝不碰授权） |
+| 桌面常驻与管理 | 系统托盘常驻、托盘快捷切号、二次启动唤起窗口、全局热键（`Ctrl+Alt+Space`）、开机自启、窗口几何记忆、置顶/备注/排序与安全清缓存 |
+| 云端加密免登录 | 支持单账号导出及整包 AES-256-GCM 端到端加密同步（云盘同步目录 / WebDAV / GitHub 私有 Gist / 本地文件），第二台设备一键拉取并自动建档免登录还原 |
 
 ## 安装
 
@@ -83,9 +86,12 @@ Cursor 3.x 有两种窗口形态：
 ## 结构
 
 ```
-UiBridge.cs                 WebView2 与本地服务之间的 JSON 桥
-assets/ui/                  index.html / app.css / app.js —— 全部界面
+UiBridge.cs / UiBridge.Extras.cs  WebView2 与本地服务之间的 JSON 桥
+assets/ui/                  index.html / app.css / app.js / features.js —— 全部界面
 Services/
+  DesktopIntegration.cs     系统托盘图标、右键快捷菜单与全局热键（Ctrl+Alt+Space）
+  SingleInstanceBridge.cs   单实例命名事件唤起（二次启动直接拉起已有窗口）
+  AutoStartService.cs       Windows 开机自启（HKCU\...\Run）
   CursorLocator.cs          定位 Cursor 安装，多版本时选最新
   AntigravityLocator.cs     定位 Antigravity 2.x（Antigravity.exe）
   CodexLocator.cs           定位 Codex 桌面版（商店版 ChatGPT.exe）
@@ -97,20 +103,29 @@ Services/
   StateDbReader.cs          只读 state.vscdb 取 Cursor 登录信息、按文本反查会话
   CursorAuthStore.cs        读写 state.vscdb 里的 cursorAuth/*（还原登录用）
   CursorSafeStorage.cs      Chromium safe storage：解/装 Cursor 的 token
-  Dpapi.cs                  DPAPI 保护 / 解保护（safe storage 密钥）
+  Dpapi.cs                  DPAPI 保护 / 解保护（safe storage 密钥与云通道凭据）
   WindowsCredential.cs      Windows 凭据管理器的 Generic 凭据读写
-  LoginTransfer.cs          三个应用的登录信息导出 / 还原
+  LoginTransfer.cs          单账号登录信息导出 / 还原
+  VaultTransfer.cs          端到端 AES-256-GCM 整包账号加密导出与二处免登录还原
+  CloudVaultSync.cs         三通道云端密文同步（云盘同步目录 / WebDAV / GitHub 私有 Gist）
   AntigravityLoginReader.cs 读 app_storage.json 取 Antigravity 登录名
-  CodexLoginReader.cs       解析 auth.json 的 id_token 取 Codex 邮箱与套餐
+  CodexLoginReader.cs       解析 auth.json 取 Codex 邮箱、套餐与 account_id
   NotificationFeed.cs       读 Windows 通知库，取最近的应用通知
   NotificationAttribution.cs 判断通知属于哪个账号（会话标题 / 活跃时间）
-  SettingsSync.cs           设置文件同步（哈希保护）
-  SessionSync.cs            UI 状态同步（白名单）
+  SettingsSync.cs           Cursor 设置文件同步（哈希保护）
+  ToolConfigSync.cs         Codex / Antigravity 的 MCP、Skills 与规则同步（哈希保护）
+  SessionSync.cs            Cursor UI 状态同步（白名单 + JSON 列表合并去重）
+  CursorConversationSync.cs Cursor 离线按会话冷同步（索引范围扫描 + agentKv Blob DAG 提取）
   ShareLinks.cs             会话共享的公共部分：junction 建 / 拆、备份还原、状态
-  SessionShare.cs           Antigravity 会话目录共享
+  SessionShare.cs           Antigravity 会话目录共享（开启前自动并入原有会话）
+  AntigravitySessionSync.cs Antigravity 点击增量同步与 *.bak-* 备份合并
   ProjectMirror.cs          Antigravity 项目清单同步（主→副镜像、副→主上传、剥授权）
+  ProjectMirrorWatcher.cs   Antigravity 项目清单实时监听（FileSystemWatcher 防抖双向同步）
   CodexShare.cs             Codex 会话共享（sessions junction + CODEX_SQLITE_HOME + 信任同步）
-  CodexThreadMerge.cs       开启 Codex 共享前把副账号已有会话并入主账号的会话库
+  CodexThreadMerge.cs       Codex 会话增量合并（开启共享前自动合并 + 任意账号点击同步）
+  LocalUsageModels.cs       纯离线本地额度与 Token 消耗数据模型
+  LocalUsageLedger.cs       纯离线本地分析引擎（Codex rollout/SQLite + Antigravity steps.metadata，零网络请求）
+  StorageManager.cs         多账号磁盘体积分析与安全缓存清理（跳过 junction）
   ProfileStore.cs           账号档案 JSON 持久化
   AppPrefs.cs               应用偏好
   AppCatalog.cs             三个应用的路径、进程名与隔离参数
@@ -152,13 +167,16 @@ Models/AppKind.cs           应用枚举与 JSON 转换
 
 这三个开关常被混为一谈，管的是三份不同的数据：
 
-| 开关 | 管什么 | 数据形态 | 适用 |
+| 开关 / 动作 | 管什么 | 数据形态 | 适用 |
 |---|---|---|---|
 | 同步设置 | `settings.json` / `keybindings.json` / `tasks.json` / `argv.json` / `snippets` | 启动前复制，哈希保护（目标被改过就跳过） | Cursor |
-| 同步会话 | `state.vscdb` 里 7 个白名单 UI 状态键（最近项目、终端历史、MCP 快照…） | 启动前复制，目标非空则跳过 | Cursor |
-| 共享会话 | Antigravity 的 `conversations` / `brain` / `annotations` | junction 指向主账号同一份目录，实时双向 | Antigravity |
-| 项目同步 | Antigravity 的 `.gemini\config\projects\*.json` | 主账号→副账号镜像；副账号新建的项目上传回主账号；剥掉授权 | Antigravity |
+| 同步会话（开关） | `state.vscdb` 里 7 个白名单 UI 状态键（最近项目、终端历史、MCP 快照…） | 启动前复制，目标非空则跳过 | Cursor |
+| 点击同步会话 | 挑选具体会话（`composerHeaders` + `cursorDiskKV` + 关联 `agentKv:blob`）及白名单 UI 状态合并去重 | 目标实例关闭时按需离线搬运，绝不触碰 `cursorAuth/*` | Cursor |
+| 共享会话 | Antigravity 的 `conversations` / `brain` / `annotations` | junction 指向主账号同一份目录，实时双向（开启前先并入原有会话） | Antigravity |
+| 项目同步 | Antigravity 的 `.gemini\config\projects\*.json` | 主↔副双向镜像，剥掉授权；支持切换器后台实时监听 + 一键「立即同步」 | Antigravity |
+| 点击同步会话 | 未共享账号间按 UUID 增量复制会话并同步项目；已共享账号一键对账项目并补并 `*.bak-*` | 只增不改，SQLite 在线快照 + 原子写 | Antigravity |
 | 共享会话 | Codex 的 `sessions` / `archived_sessions` / `thread-writer-locks` + 会话库 | junction + `CODEX_SQLITE_HOME` 指向主账号 | Codex |
+| 点击同步会话 | 未共享账号间增量合并 rollout 与 SQLite 线程表 + 补充工作区信任 | 复用 `CodexThreadMerge`，目标关闭时按需合并 | Codex |
 
 **共享会话不共享项目。** 会话数据在 `~/.gemini/antigravity`，项目定义在 `~/.gemini/config/projects`，
 是两棵独立的树。只挂 `conversations` 会造成一种错位：侧边栏有项目分组（名字来自共享的会话索引
