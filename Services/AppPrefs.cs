@@ -7,7 +7,7 @@ namespace CursorAccountSwitcher.Services;
 public sealed class AppPrefs
 {
     /// <summary>配置格式版本。用于把旧版本的默认值迁移到新默认值。</summary>
-    private const int CurrentSchema = 3;
+    private const int CurrentSchema = 4;
 
     /// <summary>切换器自己的配置根目录。</summary>
     public static string RootDir { get; } = Path.Combine(
@@ -35,6 +35,12 @@ public sealed class AppPrefs
     /// 会话索引由每个实例自己盯目录对账，不需要合并。窗口、登录、权限、额度仍然各自独立。
     /// </summary>
     public bool ShareAntigravitySessions { get; set; }
+
+    /// <summary>
+    /// Codex：所有副账号与主账号共用同一份会话（sessions / archived_sessions / 会话库 / 写锁）。
+    /// 默认关。登录、config.toml、窗口偏好仍然各自独立，额度跟着登录走。
+    /// </summary>
+    public bool ShareCodexSessions { get; set; }
 
     /// <summary>
     /// 用编辑器窗口（--classic）启动，而不是 Agent 面板（--glass）。
@@ -77,7 +83,7 @@ public sealed class AppPrefs
     /// 那时候是因为 glass 模式在旧版 Cursor 上有卡死问题。
     /// 新版默认改用 Agent 面板，这里把它纠正过来一次。
     ///
-    /// Schema 3 新增 Antigravity 会话共享，默认关，不需要迁移已有数据。
+    /// Schema 3 新增 Antigravity 会话共享、Schema 4 新增 Codex 会话共享，都默认关，不需要迁移已有数据。
     /// </summary>
     private static AppPrefs Migrate(AppPrefs loaded)
     {

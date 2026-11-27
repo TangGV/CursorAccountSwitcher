@@ -112,6 +112,12 @@ html, body {
   margin-top: 2px;
 }
 
+.group-tools {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
 .group-head h2 {
   margin: 0;
   font-size: 13px;

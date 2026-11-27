@@ -24,6 +24,8 @@ Cursor 默认只记一个登录态。想同时用「公司号」和「个人号�
 | 会话同步 | 白名单同步最近项目、终端历史等 UI 状态，**绝不触碰 `cursorAuth/*` 凭证** |
 | 版本选择 | 多份 Cursor 安装时自动选版本最高的那份启动 |
 | 打开项目 | 指定用某个账号的实例打开某个文件夹 |
+| 共享会话 | Antigravity / Codex 副账号与主账号共用同一批会话，分组标题上一个开关全开 |
+| 一键换号 | 卡片菜单「切换到这个账号」：关掉同应用其它账号再启动这个，配合共享会话接着聊 |
 | 导出 / 还原登录 | 把某个账号的登录态导出成一个文件，在另一台机器上还原后免登录（可选密码加密） |
 
 ## 安装
@@ -104,8 +106,11 @@ Services/
   NotificationAttribution.cs 判断通知属于哪个账号（会话标题 / 活跃时间）
   SettingsSync.cs           设置文件同步（哈希保护）
   SessionSync.cs            UI 状态同步（白名单）
-  SessionShare.cs           Antigravity 会话目录共享（junction）
-  ProjectMirror.cs          Antigravity 项目清单镜像（单向、剥授权）
+  ShareLinks.cs             会话共享的公共部分：junction 建 / 拆、备份还原、状态
+  SessionShare.cs           Antigravity 会话目录共享
+  ProjectMirror.cs          Antigravity 项目清单同步（主→副镜像、副→主上传、剥授权）
+  CodexShare.cs             Codex 会话共享（sessions junction + CODEX_SQLITE_HOME + 信任同步）
+  CodexThreadMerge.cs       开启 Codex 共享前把副账号已有会话并入主账号的会话库
   ProfileStore.cs           账号档案 JSON 持久化
   AppPrefs.cs               应用偏好
   AppCatalog.cs             三个应用的路径、进程名与隔离参数
@@ -152,7 +157,8 @@ Models/AppKind.cs           应用枚举与 JSON 转换
 | 同步设置 | `settings.json` / `keybindings.json` / `tasks.json` / `argv.json` / `snippets` | 启动前复制，哈希保护（目标被改过就跳过） | Cursor |
 | 同步会话 | `state.vscdb` 里 7 个白名单 UI 状态键（最近项目、终端历史、MCP 快照…） | 启动前复制，目标非空则跳过 | Cursor |
 | 共享会话 | Antigravity 的 `conversations` / `brain` / `annotations` | junction 指向主账号同一份目录，实时双向 | Antigravity |
-| 项目镜像 | Antigravity 的 `.gemini\config\projects\*.json` | 从主账号单向复制，剥掉授权 | Antigravity |
+| 项目同步 | Antigravity 的 `.gemini\config\projects\*.json` | 主账号→副账号镜像；副账号新建的项目上传回主账号；剥掉授权 | Antigravity |
+| 共享会话 | Codex 的 `sessions` / `archived_sessions` / `thread-writer-locks` + 会话库 | junction + `CODEX_SQLITE_HOME` 指向主账号 | Codex |
 
 **共享会话不共享项目。** 会话数据在 `~/.gemini/antigravity`，项目定义在 `~/.gemini/config/projects`，
 是两棵独立的树。只挂 `conversations` 会造成一种错位：侧边栏有项目分组（名字来自共享的会话索引
@@ -169,7 +175,15 @@ Models/AppKind.cs           应用枚举与 JSON 转换
   目标文件被本账号改过（改名、换文件夹）就保留本账号版本，撤销时也不删。
 - 本账号已有指向同一文件夹的项目时不再复制一份。
 - 写入走临时文件 + 替换，避免 watcher 读到半个 json。
-- 只能在实例没运行时做；`Enable` 建完链接会顺带镜像，老账号则由启动前的 `EnsureProjects` 补。
+- 只能在实例没运行时做；`Enable` 建完链接会顺带同步，之后**每次启动前**都会增量同步一次
+  （`SessionShare.SyncProjects`）：主账号新增 / 改动的项目补过来，主账号删掉的项目
+  （本账号没改过的那份）跟着删。
+- 副账号里新建的项目会上传到主账号（同样剥授权），再由主账号分发给其他共享账号；
+  主账号已有同 id 或同文件夹的项目时不上传。
+
+**选择器里只看到 3 个项目是正常的。** 「Recent」只列最近活跃的 3 个项目；完整列表在
+「This Computer」子菜单里，超过 6 个项目时还会出现搜索框。实测 `ReadProjects` 能返回所有镜像项目，
+`permissionGrants.v2Migrated` 缺失也不影响读取。
 
 ## Codex 多账号
 
@@ -188,6 +202,32 @@ VS Code，窗口可见时 WM_CLOSE 会正常退出（实测 2 秒内），有未
 
 卡片状态按窗口可见性区分：进程在但窗口不可见时显示「已在后台 · 窗口已关闭」，圆点变黄，
 这时「打开」能把窗口重新叫出来。
+
+### Codex 共享会话
+
+Codex 的会话分两部分：`CODEX_HOME\sessions` 下的 rollout 文件，和 `state_5.sqlite` 等会话库
+（位置由 `CODEX_SQLITE_HOME` / 顶层 `sqlite_home` 决定，默认就是 `CODEX_HOME`）。
+只改会话库位置不够——`thread/list` 会过滤掉 rollout 路径不在本账号 `CODEX_HOME\sessions` 下的会话，
+列表是空的。所以共享同时做两件事：
+
+- `sessions` / `archived_sessions` / `thread-writer-locks` 建 junction 指向主账号；
+- 启动时带 `CODEX_SQLITE_HOME=<主账号会话库目录>`。
+
+`auth.json`、`config.toml`、`.codex-global-state.*` 不共享，登录和额度各自独立。
+
+开启前会把副账号已有的会话并入主账号（`CodexThreadMerge`）：rollout 文件复制过去（同名跳过），
+`threads` / `thread_turns` / `thread_items` / `thread_goals` 等表按 id 增量插入，rollout 路径改写到
+主账号目录，项目按根目录合并。原目录改名成 `*.bak-时间戳` 保留。撤销共享时还原备份；共享期间新建
+的会话留在主账号。
+
+主账号 `config.toml` 里 `trust_level = "trusted"` 的工作区，每次启动副账号前都会补进副账号的
+`config.toml`，免得切过去打开同一个会话又要重新确认信任。
+
+## 一键换号
+
+卡片菜单「切换到这个账号」在同一应用有其它账号运行时出现：先关掉那些账号（Codex 结束进程树，
+Antigravity 发 WM_CLOSE 等它退出），再启动或叫出这一个。配合共享会话，额度用完时一键换号，
+侧边栏还是那批会话，打开就能接着聊。同一个会话不要在两个账号里同时开着。
 
 ## 通知与多实例
 

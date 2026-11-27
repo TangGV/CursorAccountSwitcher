@@ -68,11 +68,6 @@
           <span class="track"><span class="knob"></span></span>
           <span class="switch-label">同步会话</span>
         </label>
-        <label class="switch" title="Antigravity 专用：让所有副账号与主账号共用同一份会话目录（conversations / brain）。窗口、登录、权限和额度仍然各自独立；同一会话不能两边同时运行。"> 
-          <input type="checkbox" id="prefShareSessions" />
-          <span class="track"><span class="knob"></span></span>
-          <span class="switch-label">共享会话</span>
-        </label>
         <button id="btnPrefs" class="link">设置文件</button>
       </div>
     </footer>
@@ -80,6 +75,7 @@
 
   <!-- 更多操作菜单 -->
   <div id="menu" class="menu" hidden>
+    <div class="menu-item" data-act="switchTo" data-when="switchable">切换到这个账号（关闭同应用其它账号）</div>
     <div class="menu-item" data-act="openProject">用这个账号打开项目…</div>
     <div class="menu-sep" data-when="running"></div>
     <div class="menu-item" data-act="open" data-when="running">打开窗口</div>

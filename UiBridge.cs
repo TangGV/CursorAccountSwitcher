@@ -120,6 +120,7 @@ public sealed class UiBridge
         "open" => await OpenWindowAsync(ArgString(arg, "id")),
         "restart" => await RestartAsync(ArgString(arg, "id")),
         "close" => await CloseAsync(ArgString(arg, "id")),
+        "switchTo" => await SwitchToAsync(ArgString(arg, "id")),
         "openProject" => await OpenProjectAsync(ArgString(arg, "id")),
         "add" => AddAccount(arg),
         "rename" => RenameAccount(arg),
@@ -162,6 +163,7 @@ public sealed class UiBridge
             syncSettings = _prefs.SyncSettingsFromMain,
             syncSession = _prefs.SyncSessionFromMain,
             shareAntigravitySessions = _prefs.ShareAntigravitySessions,
+            shareCodexSessions = _prefs.ShareCodexSessions,
             useClassicWindow = _prefs.UseClassicWindow,
             installPath = cursorInstall?.Path,
             installVersion = cursorInstall?.Version ?? "",
@@ -223,6 +225,8 @@ public sealed class UiBridge
                 _prefs.SyncSessionFromMain = b.GetBoolean();
             if (arg.TryGetProperty("shareAntigravitySessions", out var share) && share.ValueKind is JsonValueKind.True or JsonValueKind.False)
                 _prefs.ShareAntigravitySessions = share.GetBoolean();
+            if (arg.TryGetProperty("shareCodexSessions", out var codexShare) && codexShare.ValueKind is JsonValueKind.True or JsonValueKind.False)
+                _prefs.ShareCodexSessions = codexShare.GetBoolean();
             if (arg.TryGetProperty("useClassicWindow", out var c) && c.ValueKind is JsonValueKind.True or JsonValueKind.False)
                 _prefs.UseClassicWindow = c.GetBoolean();
             if (arg.TryGetProperty("activeApp", out var app) && app.ValueKind == JsonValueKind.String)
@@ -350,7 +354,7 @@ public sealed class UiBridge
         var isRunning = pids.Count > 0;
         // 进程在但窗口不可见：用户关掉的是窗口，应用还挂在托盘里。
         var isHidden = isRunning && !snapshot.HasVisibleWindow(pids);
-        var share = p.App == AppKind.Antigravity ? SessionShare.Inspect(p) : null;
+        var share = InspectShare(p);
 
         if (deep)
         {
@@ -388,7 +392,8 @@ public sealed class UiBridge
             statusText = StatusText(p, isRunning, isHidden),
             dataDirExists = SafeExists(p.DataDir),
             shareStatus = share?.Status,
-            shareBadge = share is null ? "" : SessionShare.BadgeText(share),
+            shareBadge = share is null ? "" : ShareLinks.BadgeText(share),
+            shareDetail = share?.Detail ?? "",
             canShare = share?.Status is "off" or "partial",
             notice = notices.TryGetValue(p.Id, out var n)
                 ? new { title = n.Title, body = n.Body, at = n.Arrival.ToString("MM-dd HH:mm") }
@@ -480,7 +485,7 @@ public sealed class UiBridge
             return await LaunchCodexAsync(profile, exe);
         }
 
-        PrepareDataDir(profile);
+        PrepareDataDir(profile, idle: true);
 
         try
         {
@@ -513,7 +518,7 @@ public sealed class UiBridge
             return new { message = runningMessage };
         }
 
-        PrepareDataDir(profile);
+        PrepareDataDir(profile, idle: true);
 
         try
         {
@@ -522,7 +527,7 @@ public sealed class UiBridge
                 profile.DataDir,
                 DefaultDir(profile),
                 mode: null,
-                environment: profile.IsMain ? null : CodexEnvironment(profile));
+                environment: profile.IsMain ? null : CodexShare.LaunchEnvironment(profile));
         }
         catch (Exception ex)
         {
@@ -533,15 +538,12 @@ public sealed class UiBridge
         return new { message = $"正在启动「{profile.Name}」…" };
     }
 
-    /// <summary>Codex 副账号的进程环境：只换 CODEX_HOME。</summary>
-    private static IReadOnlyDictionary<string, string> CodexEnvironment(AccountProfile profile) =>
-        new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase)
-        {
-            ["CODEX_HOME"] = Path.GetFullPath(profile.DataDir),
-        };
-
-    /// <summary>启动前准备：确保目录存在，按偏好同步设置与会话。</summary>
-    private void PrepareDataDir(AccountProfile profile)
+    /// <summary>
+    /// 启动前准备：确保目录存在，按偏好同步设置与会话。
+    /// <paramref name="idle"/> 表示调用方已经确认这个账号没在运行——换链接、写项目清单、改 config.toml
+    /// 都只能在这时候做，运行中的实例握着旧目录的句柄、也会整文件改写这些配置。
+    /// </summary>
+    private void PrepareDataDir(AccountProfile profile, bool idle)
     {
         try
         {
@@ -555,29 +557,9 @@ public sealed class UiBridge
             throw new InvalidOperationException("创建数据目录失败：" + ex.Message);
         }
 
-        // Antigravity 会话共享：开关打开时保证链接已就位。
-        // 先廉价地看一眼现状，只有确实需要变更时才付一次进程查询的开销——
-        // 换链接必须在实例没跑的时候做，否则应用还握着旧目录的句柄。
-        if (profile.App == AppKind.Antigravity && _prefs.ShareAntigravitySessions)
+        if (idle && !profile.IsMain)
         {
-            try
-            {
-                var share = SessionShare.Inspect(profile);
-                if (share.Status != "on"
-                    && !new RuntimeSnapshot().IsRunning(profile))
-                {
-                    SessionShare.Enable(profile);
-                }
-                else if (share.Status == "on" && share.ProjectsStatus != "on")
-                {
-                    // 链接早就建好的老账号不会再走 Enable，项目清单得单独补一次。
-                    SessionShare.EnsureProjects(profile, out _);
-                }
-            }
-            catch
-            {
-                // 共享失败按「用自己目录」处理，启动本身不受影响。
-            }
+            PrepareShare(profile);
         }
 
         if (profile.IsMain) return;
@@ -610,6 +592,64 @@ public sealed class UiBridge
             SessionSync.SyncFromMain(DefaultDir(profile), profile.DataDir);
         }
     }
+
+    /// <summary>
+    /// 共享开关打开时，启动前把链接补齐，并把会话之外跟着走的东西对齐：
+    /// Antigravity 是项目清单（两个方向），Codex 是工作区信任。
+    /// 共享失败按「用自己目录」处理，启动本身不受影响。
+    /// </summary>
+    private void PrepareShare(AccountProfile profile)
+    {
+        try
+        {
+            switch (profile.App)
+            {
+                case AppKind.Antigravity when _prefs.ShareAntigravitySessions:
+                    if (SessionShare.Inspect(profile).Status != "on")
+                    {
+                        SessionShare.Enable(profile);
+                    }
+                    else
+                    {
+                        SessionShare.SyncProjects(profile);
+                    }
+
+                    break;
+
+                case AppKind.Antigravity:
+                    // 开关关着但这个账号单独开过共享：项目清单照样要跟上。
+                    SessionShare.SyncProjects(profile);
+                    break;
+
+                case AppKind.Codex when _prefs.ShareCodexSessions:
+                    if (CodexShare.Inspect(profile).Status != "on")
+                    {
+                        CodexShare.Enable(profile);
+                    }
+                    else
+                    {
+                        CodexShare.SyncTrust(profile);
+                    }
+
+                    break;
+
+                case AppKind.Codex when CodexShare.Inspect(profile).Status == "on":
+                    CodexShare.SyncTrust(profile);
+                    break;
+            }
+        }
+        catch
+        {
+            // 见方法注释。
+        }
+    }
+
+    private static ShareState? InspectShare(AccountProfile profile) => profile.App switch
+    {
+        AppKind.Antigravity => SessionShare.Inspect(profile),
+        AppKind.Codex => CodexShare.Inspect(profile),
+        _ => null,
+    };
 
     /// <summary>
     /// 「打开」：只把已有窗口显示出来并切到前台，不启动新进程。
@@ -753,7 +793,7 @@ public sealed class UiBridge
             return true;
         }).ConfigureAwait(true);
 
-    private Task<object?> OpenProjectAsync(string id)
+    private async Task<object?> OpenProjectAsync(string id)
     {
         var profile = FindProfile(id);
 
@@ -766,10 +806,11 @@ public sealed class UiBridge
 
         if (dialog.ShowDialog(_window) != true)
         {
-            return Task.FromResult<object?>(new { message = "" });
+            return new { message = "" };
         }
 
-        PrepareDataDir(profile);
+        var idle = !await Task.Run(() => new RuntimeSnapshot().IsRunning(profile));
+        PrepareDataDir(profile, idle);
         InstanceService.Launch(
             exe,
             profile.DataDir,
@@ -777,9 +818,48 @@ public sealed class UiBridge
             WindowModeFor(profile),
             dialog.FolderName,
             profile.App == AppKind.Codex && !profile.IsMain
-                ? CodexEnvironment(profile)
+                ? CodexShare.LaunchEnvironment(profile)
                 : AppCatalog.IsolatedEnvironment(profile));
-        return Task.FromResult<object?>(new { message = "已发出打开请求" });
+        return new { message = "已发出打开请求" };
+    }
+
+    /// <summary>
+    /// 「切换到这个账号」：关掉同一应用里其它正在运行的账号，再启动（或叫出）这一个。
+    ///
+    /// 配合会话共享就是无缝换号：A 账号额度用完了，一键切到 B，侧边栏还是那批会话，接着聊。
+    /// 不关也能并行跑，但同一个会话两边同时开着容易互相覆盖已读和草稿，切换语义更干净。
+    /// </summary>
+    private async Task<object?> SwitchToAsync(string id)
+    {
+        var profile = FindProfile(id);
+        var exe = RequireExe(profile.App);
+
+        var others = await Task.Run(() =>
+        {
+            var snapshot = new RuntimeSnapshot();
+            return _store.Profiles
+                .Where(p => p.App == profile.App && p.Id != profile.Id && snapshot.IsRunning(p))
+                .ToList();
+        });
+
+        var closed = new List<string>();
+        foreach (var other in others)
+        {
+            if (await CloseInstanceAsync(other))
+            {
+                await WaitUntilStoppedAsync(other);
+                closed.Add(other.Name);
+            }
+        }
+
+        var runningMessage = await TryShowRunningAsync(profile);
+        if (runningMessage is null)
+        {
+            await StartInstanceAsync(profile, exe);
+        }
+
+        var prefix = closed.Count > 0 ? $"已关闭「{string.Join("」「", closed)}」，" : "";
+        return new { message = $"{prefix}已切换到「{profile.Name}」" };
     }
 
     /// <summary>
@@ -845,16 +925,15 @@ public sealed class UiBridge
 
         // 先摘掉会话共享链接：junction 在递归删除时会被当成普通目录，
         // 顺着链接就会删到主账号的会话数据。RemoveJunction 只摘链接不碰目标。
-        if (profile.App == AppKind.Antigravity && SessionShare.CanShare(profile, out _))
+        if (profile.App == AppKind.Antigravity && SessionShare.CanShare(profile, out _)
+            && SessionShare.StoreRootFor(profile) is { } storeRoot)
         {
-            foreach (var name in SessionShare.Names)
-            {
-                var root = SessionShare.StoreRootFor(profile);
-                if (root is not null)
-                {
-                    ReparsePoint.RemoveJunction(Path.Combine(root, name));
-                }
-            }
+            ShareLinks.RemoveLinks(storeRoot, SessionShare.Names);
+        }
+
+        if (profile.App == AppKind.Codex && CodexShare.CanShare(profile, out _))
+        {
+            ShareLinks.RemoveLinks(profile.DataDir, CodexShare.Names);
         }
 
         if (deleteData && SafeExists(dataPath))
@@ -897,22 +976,23 @@ public sealed class UiBridge
 
     // ---------------------------------------------------------------- 会话共享
 
-    /// <summary>返回所有 Antigravity 账号的共享状态，供界面标记。</summary>
+    /// <summary>返回所有 Antigravity / Codex 账号的共享状态，供界面标记。</summary>
     private object GetShareState()
     {
         var items = _store.Profiles
-            .Where(p => p.App == AppKind.Antigravity)
+            .Where(p => p.App is AppKind.Antigravity or AppKind.Codex)
             .Select(p =>
             {
-                var state = SessionShare.Inspect(p);
+                var state = InspectShare(p)!;
                 return new
                 {
                     id = p.Id,
                     name = p.Name,
+                    app = AppCatalog.ToKey(p.App),
                     isMain = p.IsMain,
                     status = state.Status,
                     detail = state.Detail,
-                    badge = SessionShare.BadgeText(state),
+                    badge = ShareLinks.BadgeText(state),
                     targetPath = state.TargetPath,
                     linked = state.Linked,
                     projectsStatus = state.ProjectsStatus,
@@ -924,6 +1004,8 @@ public sealed class UiBridge
         return new
         {
             enabled = _prefs.ShareAntigravitySessions,
+            codexEnabled = _prefs.ShareCodexSessions,
+            codexHome = CodexShare.MainHome,
             storeRoot = SessionShare.StoreRoot,
             storeExists = SafeExists(SessionShare.StoreRoot),
             sourceProjects = SafeExists(ProjectMirror.SourceRoot),
@@ -932,16 +1014,16 @@ public sealed class UiBridge
     }
 
     /// <summary>
-    /// 打开 / 撤销某个 Antigravity 副账号的会话共享。
+    /// 打开 / 撤销某个 Antigravity 或 Codex 副账号的会话共享。
     /// 必须先关掉实例：链接切换过程中应用正持有目录句柄，改完它会继续往旧路径写。
     /// </summary>
     private async Task<object?> SetShareAsync(string id, bool enable)
     {
         var profile = FindProfile(id);
 
-        if (profile.App != AppKind.Antigravity)
+        if (profile.App is not (AppKind.Antigravity or AppKind.Codex))
         {
-            throw new InvalidOperationException("只有 Antigravity 账号支持会话共享。");
+            throw new InvalidOperationException("只有 Antigravity 和 Codex 账号支持会话共享。");
         }
 
         if (await Task.Run(() => new RuntimeSnapshot().IsRunning(profile)))
@@ -950,9 +1032,13 @@ public sealed class UiBridge
             throw new InvalidOperationException($"「{profile.Name}」正在运行，请先关闭它再{verb}会话共享。");
         }
 
-        var result = await Task.Run(() => enable
-            ? SessionShare.Enable(profile)
-            : SessionShare.Disable(profile));
+        var result = await Task.Run(() => (profile.App, enable) switch
+        {
+            (AppKind.Codex, true) => CodexShare.Enable(profile),
+            (AppKind.Codex, false) => CodexShare.Disable(profile),
+            (_, true) => SessionShare.Enable(profile),
+            _ => SessionShare.Disable(profile),
+        });
 
         return new
         {
@@ -961,7 +1047,7 @@ public sealed class UiBridge
             {
                 status = result.State.Status,
                 detail = result.State.Detail,
-                badge = SessionShare.BadgeText(result.State),
+                badge = ShareLinks.BadgeText(result.State),
                 linked = result.State.Linked,
                 projectsStatus = result.State.ProjectsStatus,
                 projectsMirrored = result.State.ProjectsMirrored,

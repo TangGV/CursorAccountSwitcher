@@ -31,19 +31,6 @@ public static class SessionShare
     /// </summary>
     private static readonly string[] SharedNames = { "conversations", "brain", "annotations" };
 
-    private const string BackupPrefix = ".bak-";
-
-    /// <summary>状态：unsupported / off / on / partial / error。</summary>
-    public sealed record ShareState(
-        string Status,
-        string Detail,
-        string TargetPath,
-        IReadOnlyList<string> Linked,
-        string ProjectsStatus = "none",
-        int ProjectsMirrored = 0);
-
-    public sealed record ShareResult(bool Ok, string Message, ShareState State);
-
     public static IReadOnlyList<string> Names => SharedNames;
 
     /// <summary>
@@ -153,46 +140,8 @@ public static class SessionShare
             return new ShareState("unsupported", "读不到这个账号的用户目录。", StoreRoot, Array.Empty<string>());
         }
 
-        var linked = new List<string>();
-        var problems = new List<string>();
-
-        foreach (var name in SharedNames)
-        {
-            var link = Path.Combine(root, name);
-            if (!ReparsePoint.Exists(link))
-            {
-                continue;
-            }
-
-            if (!ReparsePoint.IsLink(link))
-            {
-                continue;
-            }
-
-            var target = ReparsePoint.GetTarget(link);
-            if (target is not null && PathsEqual(target, Path.Combine(StoreRoot, name)))
-            {
-                linked.Add(name);
-            }
-            else
-            {
-                problems.Add($"{name} 指向 {target ?? "未知位置"}");
-            }
-        }
-
-        var status = problems.Count > 0
-            ? "error"
-            : linked.Count == 0
-                ? "off"
-                : linked.Count == SharedNames.Length ? "on" : "partial";
-
-        var detail = status switch
-        {
-            "on" => "已在用主账号的会话目录。",
-            "off" => "使用自己的会话目录。",
-            "partial" => "只共享了一部分：" + string.Join("、", linked) + "。",
-            _ => "链接指向了别的位置：" + string.Join("；", problems) + "。先撤销共享再重试。",
-        };
+        var links = ShareLinks.Inspect(root, StoreRoot, SharedNames);
+        var detail = ShareLinks.Describe(links, "已在用主账号的会话目录。", "使用自己的会话目录。");
 
         // 项目清单是另一棵树：会话共享只挂 conversations / brain / annotations，
         // project_id 跟着会话过来了，项目定义还在主账号自己的 config\projects 下。
@@ -206,7 +155,7 @@ public static class SessionShare
             _ => "",
         };
 
-        return new ShareState(status, detail, StoreRoot, linked, projects.Status, projects.Mirrored);
+        return new ShareState(links.Status, detail, StoreRoot, links.Linked, projects.Status, projects.Mirrored);
     }
 
     // ------------------------------------------------------------------ 打开 / 撤销
@@ -228,85 +177,34 @@ public static class SessionShare
             return new ShareResult(false, "读不到这个账号的用户目录。", Inspect(profile));
         }
 
-        var changed = 0;
         var notes = new List<string>();
 
-        foreach (var name in SharedNames)
+        // annotations 在留档前先把「主账号还没有的已读记录」补进共享目录，
+        // 否则这些会话（大多在各自 .bak 里，主账号本来就没见过）会重新变成未读。
+        var changed = ShareLinks.Link(root, StoreRoot, SharedNames, notes, (name, link, target) =>
         {
-            var target = Path.Combine(StoreRoot, name);
-            var link = Path.Combine(root, name);
-
-            try
+            if (name != "annotations")
             {
-                Directory.CreateDirectory(target);
-                Directory.CreateDirectory(root);
-
-                if (ReparsePoint.Exists(link))
-                {
-                    if (ReparsePoint.IsLink(link))
-                    {
-                        var current = ReparsePoint.GetTarget(link);
-                        if (current is not null && PathsEqual(current, target))
-                        {
-                            continue; // 已经挂好
-                        }
-
-                        notes.Add($"{name} 已经是指向 {current ?? "未知位置"} 的链接，未覆盖");
-                        continue;
-                    }
-
-                    // 真实目录：空的直接删掉（非递归，安全）；有内容的改名留档。
-                    if (!Directory.EnumerateFileSystemEntries(link).Any())
-                    {
-                        Directory.Delete(link, recursive: false);
-                    }
-                    else
-                    {
-                        // annotations 在留档前先把「主账号还没有的已读记录」补进共享目录，
-                        // 否则这些会话（大多在各自 .bak 里，主账号本来就没见过）会重新变成未读。
-                        if (name == "annotations")
-                        {
-                            var merged = MergeAnnotations(link, target);
-                            if (merged > 0)
-                            {
-                                notes.Add($"补进 {merged} 条已读记录");
-                            }
-                        }
-
-                        var backup = UniqueBackupPath(link);
-                        Directory.Move(link, backup);
-                        notes.Add($"{name} 原有内容保留在 {Path.GetFileName(backup)}");
-                    }
-                }
-
-                ReparsePoint.CreateJunction(link, target);
-                changed++;
+                return;
             }
-            catch (Exception ex)
+
+            var merged = MergeAnnotations(link, target);
+            if (merged > 0)
             {
-                notes.Add($"{name} 共享失败：{ex.Message}");
+                notes.Add($"补进 {merged} 条已读记录");
             }
+        });
+
+        var ok = Inspect(profile).Status == "on";
+
+        // 会话链接建好之后再同步项目清单：链接失败时不该留下半套项目。
+        // 顺序有意为之——项目清单只影响下拉框能不能选，会话才是主体。
+        if (ok)
+        {
+            SyncProjectsCore(profile, notes);
         }
 
         var state = Inspect(profile);
-        var ok = state.Status == "on";
-
-        // 会话链接建好之后再镜像项目清单：链接失败时不该留下半套项目。
-        // 顺序有意为之——项目清单只影响下拉框能不能选，会话才是主体。
-        try
-        {
-            var mirror = ProjectMirror.Enable(profile, notes);
-            if (mirror.Added > 0)
-            {
-                notes.Add($"镜像了 {mirror.Added} 个项目");
-            }
-        }
-        catch (Exception ex)
-        {
-            notes.Add("项目清单镜像失败：" + ex.Message);
-        }
-
-        state = Inspect(profile);
 
         var message = ok
             ? changed > 0
@@ -338,34 +236,8 @@ public static class SessionShare
             return new ShareResult(false, "读不到这个账号的用户目录。", Inspect(profile));
         }
 
-        var changed = 0;
         var notes = new List<string>();
-
-        foreach (var name in SharedNames)
-        {
-            var link = Path.Combine(root, name);
-
-            try
-            {
-                if (ReparsePoint.IsLink(link) && ReparsePoint.RemoveJunction(link))
-                {
-                    changed++;
-                }
-
-                // 还原最近一次的备份。链接刚摘掉，原名应该不存在。
-                var backups = SafeBackups(link);
-                if (backups.Count > 0 && !ReparsePoint.Exists(link))
-                {
-                    Directory.Move(backups[0], link);
-                    notes.Add($"{name} 已还原原目录");
-                    changed++;
-                }
-            }
-            catch (Exception ex)
-            {
-                notes.Add($"{name} 撤销失败：{ex.Message}");
-            }
-        }
+        var changed = ShareLinks.Unlink(root, SharedNames, notes);
 
         // 项目清单一起收掉：会话已经指回自己的目录，留着主账号的项目只会指向
         // 这个账号看不见的会话。被本账号改过的文件 Disable 会保留。
@@ -394,50 +266,48 @@ public static class SessionShare
         return new ShareResult(true, message, Inspect(profile));
     }
 
-    /// <summary>给界面用的简短标签。</summary>
-    public static string BadgeText(ShareState state) => state.Status switch
-    {
-        "on" => "共享会话",
-        "partial" => "共享中（部分）",
-        "error" => "共享异常",
-        _ => "",
-    };
-
     /// <summary>
-    /// 会话已经共享、但项目清单还没镜像时补一次。
+    /// 每次启动已共享的副账号前同步一次项目清单（廉价：十几个小 json）。
     ///
-    /// 为什么单独一个入口：<see cref="Enable"/> 只在链接不完整时被调用，
-    /// 老账号的链接早就建好了，不会再走一遍 Enable —— 而项目清单是后来才加的功能。
-    /// 返回是否真的写了文件。
+    /// 不能只在「还没镜像」时做：主账号之后新建、改名、删除的项目，
+    /// 以及别的副账号自己新建的项目，都要靠这一步才能传到这个账号。
+    /// 调用方负责确认实例没在运行。
     /// </summary>
-    public static bool EnsureProjects(AccountProfile profile, out string note)
+    public static string SyncProjects(AccountProfile profile)
     {
-        note = "";
-        if (!CanShare(profile, out _))
+        if (!CanShare(profile, out _) || Inspect(profile).Status != "on")
         {
-            return false;
-        }
-
-        if (ProjectMirror.Inspect(profile).Status == "on")
-        {
-            return false;
+            return "";
         }
 
         var notes = new List<string>();
+        SyncProjectsCore(profile, notes);
+        return string.Join("；", notes);
+    }
+
+    private static void SyncProjectsCore(AccountProfile profile, List<string> notes)
+    {
         try
         {
-            var result = ProjectMirror.Enable(profile, notes);
-            if (result.Added > 0)
+            var mirror = ProjectMirror.Sync(profile, notes);
+            if (mirror.Uploaded > 0)
             {
-                note = $"镜像了 {result.Added} 个项目";
+                notes.Add($"把这个账号新建的 {mirror.Uploaded} 个项目共享给了其他账号");
             }
 
-            return result.Changed;
+            if (mirror.Added > 0)
+            {
+                notes.Add($"同步了 {mirror.Added} 个项目");
+            }
+
+            if (mirror.Removed > 0)
+            {
+                notes.Add($"移除了 {mirror.Removed} 个主账号已删除的项目");
+            }
         }
         catch (Exception ex)
         {
-            note = "项目清单镜像失败：" + ex.Message;
-            return false;
+            notes.Add("项目清单同步失败：" + ex.Message);
         }
     }
 
@@ -493,57 +363,5 @@ public static class SessionShare
         }
 
         return merged;
-    }
-
-    private static List<string> SafeBackups(string linkPath)
-    {
-        var parent = Path.GetDirectoryName(linkPath);
-        if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent))
-        {
-            return new List<string>();
-        }
-
-        var name = Path.GetFileName(linkPath);
-        try
-        {
-            return Directory.GetDirectories(parent, name + BackupPrefix + "*")
-                .OrderByDescending(p => p, StringComparer.OrdinalIgnoreCase)
-                .ToList();
-        }
-        catch
-        {
-            return new List<string>();
-        }
-    }
-
-    private static string UniqueBackupPath(string linkPath)
-    {
-        var parent = Path.GetDirectoryName(linkPath) ?? ".";
-        var name = Path.GetFileName(linkPath);
-        var stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
-
-        var candidate = Path.Combine(parent, name + BackupPrefix + stamp);
-        var index = 1;
-        while (ReparsePoint.Exists(candidate))
-        {
-            candidate = Path.Combine(parent, name + BackupPrefix + stamp + "-" + index++);
-        }
-
-        return candidate;
-    }
-
-    private static bool PathsEqual(string a, string b)
-    {
-        try
-        {
-            return string.Equals(
-                Path.GetFullPath(a).TrimEnd('\\', '/'),
-                Path.GetFullPath(b).TrimEnd('\\', '/'),
-                StringComparison.OrdinalIgnoreCase);
-        }
-        catch
-        {
-            return false;
-        }
     }
 }

@@ -98,7 +98,38 @@ window.__resolve = function (payloadJson) {
 // ---------------------------------------------------------------- 状态
 let accounts = [];
 let prefs = {};
-let settings = { activeApp: 'cursor', useClassicWindow: false, syncSettings: true, syncSession: true, shareAntigravitySessions: false };
+let settings = {
+  activeApp: 'cursor',
+  useClassicWindow: false,
+  syncSettings: true,
+  syncSession: true,
+  shareAntigravitySessions: false,
+  shareCodexSessions: false,
+};
+
+const SHARE_APPS = {
+  antigravity: {
+    label: 'Antigravity',
+    key: 'shareAntigravitySessions',
+    tip: '让所有副账号与主账号共用同一份会话（conversations / brain / annotations），项目列表双向同步。登录、权限和额度仍然各自独立；同一会话不要两边同时运行。',
+  },
+  codex: {
+    label: 'Codex',
+    key: 'shareCodexSessions',
+    tip: '让所有副账号与主账号共用同一份会话（sessions / archived_sessions 和会话库），工作区信任同步。登录、额度和 config.toml 仍然各自独立；同一会话不要两边同时运行。',
+  },
+};
+
+function shareSwitchHtml(app) {
+  const spec = SHARE_APPS[app];
+  if (!spec) return '';
+  return `
+        <label class="switch" title="${escapeHtml(spec.tip)}">
+          <input type="checkbox" data-share-app="${app}" ${settings[spec.key] ? 'checked' : ''} />
+          <span class="track"><span class="knob"></span></span>
+          <span class="switch-label">共享会话</span>
+        </label>`;
+}
 let lastMenuAnchor = null;
 let menuAccountId = null;
 
@@ -182,7 +213,7 @@ function cardHtml(a) {
     : '';
   const defTag = a.isMain ? '<span class="tag default">默认</span>' : '';
   const shareTag = a.shareBadge
-    ? `<span class="tag share" title="与主账号共用同一份会话目录">${escapeHtml(a.shareBadge)}</span>`
+    ? `<span class="tag share" title="${escapeHtml(a.shareDetail || '与主账号共用同一份会话')}">${escapeHtml(a.shareBadge)}</span>`
     : '';
 
   // 运行中（含窗口已被关到后台）给「打开 / 重启 / 关闭」，未运行时只留「启动」。
@@ -240,7 +271,9 @@ function groupHtml(app, title, hint) {
     <section class="group">
       <div class="group-head">
         <h2>${escapeHtml(title)}</h2>
-        <button class="btn mini ghost" data-act="addApp" data-app="${app}">添加</button>
+        <div class="group-tools">${shareSwitchHtml(app)}
+          <button class="btn mini ghost" data-act="addApp" data-app="${app}">添加</button>
+        </div>
       </div>
       ${items.map(cardHtml).join('')}
       ${note}
@@ -274,8 +307,10 @@ async function loadSettings() {
   settings = await host('getSettings');
   $('prefSyncSettings').checked = !!settings.syncSettings;
   $('prefSyncSession').checked = !!settings.syncSession;
-  $('prefShareSessions').checked = !!settings.shareAntigravitySessions;
   $('prefEditorMode').checked = !!settings.useClassicWindow;
+  document.querySelectorAll('[data-share-app]').forEach((el) => {
+    el.checked = !!settings[SHARE_APPS[el.dataset.shareApp].key];
+  });
   renderSubtitle();
 }
 
@@ -295,6 +330,7 @@ function openMenu(accountId, anchorEl) {
     removable: !a.isMain,
     shareable: !!a.canShare && !a.isRunning,
     shared: a.shareStatus === 'on' || a.shareStatus === 'partial',
+    switchable: runningPeers(a).length > 0,
   };
   menu.querySelectorAll('[data-when]').forEach((el) => {
     el.hidden = !states[el.dataset.when];
@@ -428,6 +464,11 @@ document.addEventListener('click', async (e) => {
       await doLaunch(account);
       break;
 
+    case 'switchTo':
+      closeMenu();
+      await doSwitchTo(account);
+      break;
+
     case 'openProject':
       closeMenu();
       await run('openProject', () => host('openProject', { id }), '已发出打开请求');
@@ -525,20 +566,21 @@ $('prefSyncSession').addEventListener('change', async (e) => {
   await host('setSettings', { syncSettings: settings.syncSettings, syncSession: settings.syncSession });
 });
 
-// Antigravity 会话共享：一个总开关，所有副账号一起生效。
+// 会话共享：每个应用一个总开关（在分组标题上），该应用的所有副账号一起生效。
 // 逐个账号下发，运行中的跳过并提示；失败不影响其它账号。
-$('prefShareSessions').addEventListener('change', async (e) => {
-  const on = e.target.checked;
-  settings.shareAntigravitySessions = on;
-  await host('setSettings', {
-    syncSettings: settings.syncSettings,
-    syncSession: settings.syncSession,
-    shareAntigravitySessions: on,
-  });
+document.addEventListener('change', async (e) => {
+  const input = e.target.closest('[data-share-app]');
+  if (!input) return;
 
-  const targets = accounts.filter((a) => a.app === 'antigravity' && !a.isMain);
+  const app = input.dataset.shareApp;
+  const spec = SHARE_APPS[app];
+  const on = input.checked;
+  settings[spec.key] = on;
+  await host('setSettings', { [spec.key]: on });
+
+  const targets = accounts.filter((a) => a.app === app && !a.isMain);
   if (!targets.length) {
-    toast(on ? '已开启共享，添加 Antigravity 副账号后生效' : '已关闭共享');
+    toast(on ? `已开启共享，添加 ${spec.label} 副账号后生效` : '已关闭共享');
     return;
   }
 
@@ -558,7 +600,9 @@ $('prefShareSessions').addEventListener('change', async (e) => {
   if (failed.length) {
     toast(failed[0], true);
   } else if (busy.length) {
-    toast(`${on ? '已开启' : '已关闭'}；${busy.join('、')} 正在运行，关闭后自动生效`);
+    toast(on
+      ? `已开启；${busy.join('、')} 正在运行，下次启动时自动接入`
+      : `已关闭；${busy.join('、')} 正在运行，关掉后在「⋯」菜单里撤销共享`);
   } else {
     toast(on ? '已开启会话共享，副账号现在能看到的会话和主账号一致' : '已关闭会话共享');
   }
@@ -740,12 +784,22 @@ async function doShare(account, enable) {
     return;
   }
 
-  const desc = enable
-    ? '这个账号的 conversations 和 brain 目录会指向主账号的那一份，之后两边看到的是同一批会话。\n'
-      + '窗口、登录、权限和额度仍然各自独立。\n'
-      + '如果这个账号已经有自己的会话，会改名成 *.bak-时间戳 保留，不会合并也不会删除。'
-    : '摘掉指向主账号的链接，这个账号恢复用自己独立的会话目录。\n'
-      + '如果之前留下过 *.bak-时间戳 的备份目录，会还原成原目录。';
+  const descs = account.app === 'codex'
+    ? {
+      on: '这个账号的 sessions、archived_sessions 和会话库会改用主账号的那一份，之后两边看到的是同一批会话，额度用完换个账号接着聊。\n'
+        + '登录、额度和 config.toml 仍然各自独立；主账号信任过的工作区会同步过来。\n'
+        + '这个账号已有的会话会先并入主账号，原目录改名成 *.bak-时间戳 保留。',
+      off: '摘掉指向主账号的链接，这个账号恢复用共享之前的会话。\n'
+        + '共享期间新建的会话留在主账号那边，主账号和其他共享账号仍然能看到。',
+    }
+    : {
+      on: '这个账号的 conversations、brain 和 annotations 会指向主账号的那一份，之后两边看到的是同一批会话。\n'
+        + '项目列表双向同步：主账号的项目会出现在这里，这里新建的项目也会同步回主账号。\n'
+        + '窗口、登录、权限和额度仍然各自独立。如果这个账号已经有自己的会话，会改名成 *.bak-时间戳 保留。',
+      off: '摘掉指向主账号的链接，这个账号恢复用自己独立的会话目录。\n'
+        + '如果之前留下过 *.bak-时间戳 的备份目录，会还原成原目录。',
+    };
+  const desc = enable ? descs.on : descs.off;
 
   const r = await showModal({
     title: `${enable ? '开启' : '撤销'}「${account.name}」的会话共享？`,
@@ -762,6 +816,42 @@ async function doShare(account, enable) {
   } catch (err) {
     toast(String(err.message || err), true);
   }
+}
+
+function runningPeers(account) {
+  const app = account.app || 'cursor';
+  return accounts.filter((o) => (o.app || 'cursor') === app && o.id !== account.id && o.isRunning);
+}
+
+// 一键换号：关掉同一应用里其它在跑的账号，再启动 / 叫出这一个。
+async function doSwitchTo(account) {
+  if (!account) return;
+
+  const peers = runningPeers(account);
+  const names = peers.map((o) => `「${o.name}」`).join('');
+  const shared = account.isMain
+    ? peers.every((o) => o.shareStatus === 'on')
+    : account.shareStatus === 'on';
+  const lines = [`会先关闭 ${names}，再${account.isRunning ? '切到' : '启动'}「${account.name}」。`];
+  if (SHARE_APPS[account.app] && !shared) {
+    lines.push('提示：这两个账号没有共享会话，切过去后看不到原来那边的会话。可以在分组标题上打开「共享会话」。');
+  }
+
+  const r = await showModal({
+    title: `切换到「${account.name}」？`,
+    desc: lines.join('\n'),
+    choices: [{ label: '切换' }, { label: '取消' }],
+    okText: '继续',
+  });
+  if (!r || r.choice !== 0) return;
+
+  try {
+    const res = await host('switchTo', { id: account.id });
+    toast((res && res.message) || `已切换到「${account.name}」`);
+  } catch (err) {
+    toast(String(err.message || err), true);
+  }
+  await refresh();
 }
 
 async function doRemove(account) {

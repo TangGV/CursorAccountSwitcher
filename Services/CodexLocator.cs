@@ -16,9 +16,11 @@ public static class CodexLocator
             : $"{Label} v{Version} · {ExePath}";
     }
 
-    /// <summary>Codex 的默认数据目录（CODEX_HOME）。</summary>
-    public static string DefaultCodexHome { get; } =
-        Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile), ".codex");
+    /// <summary>
+    /// Codex 的默认数据目录（CODEX_HOME）。用真实用户目录而不是 USERPROFILE 环境变量：
+    /// 切换器从副账号的终端里被拉起时，环境变量指的是沙箱，会把主账号认错。
+    /// </summary>
+    public static string DefaultCodexHome { get; } = Path.Combine(SessionShare.UserProfile, ".codex");
 
     private const string AliasName = "chatgpt-desktop.exe";
 

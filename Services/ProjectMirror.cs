@@ -20,8 +20,9 @@ namespace CursorAccountSwitcher.Services;
 /// 为什么不能整目录 junction：config\projects\*.json 里带 permissionGrants，
 /// 共享出去等于 B 账号继承 A 账号批准过的命令。所以只复制身份字段，剥掉授权。
 ///
-/// 为什么不能双向：这些文件是整文件覆写、没有 journal，两个实例同时改会丢一次更新。
-/// 这里只做「主 → 副」的单向复制，且必须在实例没运行时执行。
+/// 为什么不能双向同步同一个文件：这些文件是整文件覆写、没有 journal，两个实例同时改会丢一次更新。
+/// 所以主账号已有的项目只做「主 → 副」复制；副账号自己新建的项目只「新增」到主账号、从不覆盖，
+/// 再由主账号分发给别的副账号。副账号这边必须在实例没运行时执行。
 /// </summary>
 public static class ProjectMirror
 {
@@ -76,9 +77,9 @@ public static class ProjectMirror
     /// <summary>状态：unsupported / none / off / on / partial。</summary>
     public sealed record MirrorState(string Status, int Mirrored, int Available);
 
-    public sealed record MirrorResult(int Added, int Removed, int Kept)
+    public sealed record MirrorResult(int Added, int Removed, int Kept, int Uploaded = 0)
     {
-        public bool Changed => Added > 0 || Removed > 0;
+        public bool Changed => Added > 0 || Removed > 0 || Uploaded > 0;
     }
 
     // ------------------------------------------------------------------ 查询
@@ -128,14 +129,20 @@ public static class ProjectMirror
     // ------------------------------------------------------------------ 复制 / 清理
 
     /// <summary>
-    /// 建立镜像。幂等：内容一致就只更新账本；本账号自己建的项目、或已被本账号改过的
-    /// 镜像文件一律不动，只记一条提示。调用方负责确认实例没在运行。
+    /// 同步项目清单，每次启动已共享的副账号前都会跑一遍。幂等。调用方负责确认实例没在运行。
+    ///
+    /// 两个方向：
+    ///   上行：本账号自己新建的项目（不在账本里）剥掉授权后复制给主账号。主账号是集散点，
+    ///         别的副账号下次启动时从主账号拿到它——会话是共享的，项目不跟着走的话，
+    ///         在 B 账号建的项目里聊的会话，切到 A 账号就没了归属。
+    ///   下行：主账号的项目复制给本账号；主账号改过的（改名、换文件夹）跟着更新，
+    ///         主账号删掉的跟着删。本账号改过的镜像文件、本账号自己建的同名文件一律不动。
     /// </summary>
-    public static MirrorResult Enable(AccountProfile profile, ICollection<string> notes)
+    public static MirrorResult Sync(AccountProfile profile, ICollection<string> notes)
     {
         var target = TargetRootFor(profile);
         var manifestPath = ManifestPathFor(profile);
-        if (target is null || manifestPath is null || !Directory.Exists(SourceRoot))
+        if (target is null || manifestPath is null)
         {
             return new MirrorResult(0, 0, 0);
         }
@@ -143,12 +150,16 @@ public static class ProjectMirror
         try
         {
             Directory.CreateDirectory(target);
+            Directory.CreateDirectory(SourceRoot);
         }
         catch (Exception ex)
         {
             notes.Add($"创建项目目录失败：{ex.Message}");
             return new MirrorResult(0, 0, 0);
         }
+
+        var manifest = LoadManifest(manifestPath);
+        var uploaded = Upload(target, manifest, notes);
 
         // 本账号已有的项目：id -> 它占用的文件夹。用于「同文件夹不重复建一份」。
         var existing = ReadExisting(target);
@@ -158,7 +169,6 @@ public static class ProjectMirror
             claimed.UnionWith(keys);
         }
 
-        var manifest = LoadManifest(manifestPath);
         var added = 0;
         var kept = 0;
 
@@ -228,7 +238,8 @@ public static class ProjectMirror
                 }
 
                 WriteAtomic(dest, payload);
-                manifest.Files[name] = hash;                claimed.UnionWith(keys);
+                manifest.Files[name] = hash;
+                claimed.UnionWith(keys);
                 added++;
             }
             catch (Exception ex)
@@ -237,8 +248,106 @@ public static class ProjectMirror
             }
         }
 
+        var removed = RemoveDeletedUpstream(target, manifest);
+
         SaveManifest(manifestPath, manifest);
-        return new MirrorResult(added, 0, kept);
+        return new MirrorResult(added, removed, kept, uploaded);
+    }
+
+    /// <summary>
+    /// 上行：本账号自己建的项目复制给主账号。只新增、不覆盖，主账号已有同 id 或同文件夹的项目就跳过。
+    /// 主账号可能正在运行：写的是新文件，原子替换，语言服务读目录时不会读到半个 json。
+    /// </summary>
+    private static int Upload(string target, Manifest manifest, ICollection<string> notes)
+    {
+        var mainClaimed = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var keys in ReadExisting(SourceRoot).Values)
+        {
+            mainClaimed.UnionWith(keys);
+        }
+
+        var uploaded = 0;
+        foreach (var file in SafeEnumerateJson(target))
+        {
+            var name = Path.GetFileName(file);
+            var id = Path.GetFileNameWithoutExtension(file);
+            if (manifest.Files.ContainsKey(name)
+                || ExcludedIds.Contains(id, StringComparer.OrdinalIgnoreCase)
+                || File.Exists(Path.Combine(SourceRoot, name)))
+            {
+                continue;
+            }
+
+            var node = TryRead(file);
+            if (node is null || node["sidecar"] is not null)
+            {
+                continue;
+            }
+
+            var keys = FolderUris(node).Select(PathKey).OfType<string>().ToList();
+            if (keys.Count == 0 || keys.Any(mainClaimed.Contains))
+            {
+                continue;
+            }
+
+            try
+            {
+                WriteAtomic(Path.Combine(SourceRoot, name), Strip(node, id).ToJsonString(OutJson));
+                mainClaimed.UnionWith(keys);
+                uploaded++;
+            }
+            catch (Exception ex)
+            {
+                notes.Add($"{id} 共享给主账号失败：{ex.Message}");
+            }
+        }
+
+        return uploaded;
+    }
+
+    /// <summary>主账号已经删掉的项目，本账号的镜像副本也删掉（被本账号改过的保留）。</summary>
+    private static int RemoveDeletedUpstream(string target, Manifest manifest)
+    {
+        var removed = 0;
+        foreach (var (name, hash) in manifest.Files.ToList())
+        {
+            if (File.Exists(Path.Combine(SourceRoot, name)))
+            {
+                continue;
+            }
+
+            var file = Path.Combine(target, name);
+            try
+            {
+                if (File.Exists(file) && string.Equals(Sha256File(file), hash, StringComparison.OrdinalIgnoreCase))
+                {
+                    File.Delete(file);
+                    removed++;
+                }
+
+                manifest.Files.Remove(name);
+            }
+            catch
+            {
+                // 删不掉就留着账本，下次再试。
+            }
+        }
+
+        return removed;
+    }
+
+    private static IEnumerable<string> SafeEnumerateJson(string directory)
+    {
+        try
+        {
+            return Directory.Exists(directory)
+                ? Directory.GetFiles(directory, "*.json")
+                : Array.Empty<string>();
+        }
+        catch
+        {
+            return Array.Empty<string>();
+        }
     }
 
     /// <summary>
